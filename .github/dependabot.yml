@@ -1,0 +1,47 @@
+# P3 siliconflow-speech-to-text · Dependabot
+#
+# 三个 ecosystem 各自独立更新，互不牵连：
+#   - pip            : requirements.txt / requirements-dev.txt 的依赖升级
+#   - github-actions : 把 40 位 SHA 锁的 action 升到新版本（Dependabot 会改写 SHA）
+#   - docker         : `Dockerfile:1` 的基础镜像（python:3.12-slim，已锁 @sha256 digest）
+#
+# 为什么 docker ecosystem 要开：`Dockerfile:1` 是
+# `FROM python:3.12-slim@sha256:5b5fe805...`，digest 一旦固定就**不会自己收到基础镜像的
+# 安全更新**，必须有机器定期提出「换 digest」的 PR；否则三个月后就是一具挂着已知 CVE 的镜像。
+#
+# 为什么**没有** npm ecosystem：仓库没有 package.json。
+# tests/frontend.test.mjs 用 Node 内置 `node:test`，没有 npm 依赖可升级。
+
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(pip)"
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(actions)"
+    labels:
+      - dependencies
+      - ci
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(docker)"
+    labels:
+      - dependencies
+      - docker

@@ -15,16 +15,21 @@ class El {
   constructor(id=''){ this.id=id; this.dataset={}; this.textContent=''; this.hidden=false; this.disabled=false; this.value=''; this.files=[]; this.classList=new ClassList(); this.attrs={}; this.listeners={}; this.style={}; this.children=[]; this.title=''; }
   querySelector(sel){ if(sel==='[data-button-label]'){ if(this.noLabel) return null; if(!this._label){ this._label=new El(); this._label.textContent=this.textContent; } return this._label; } return null; }
   setAttribute(k,v){ this.attrs[k]=String(v); }
+  // D7：updateStatus 在错误恢复时用 removeAttribute 摘掉 aria-invalid，
+  // 旧桩只有 setAttribute，会让真实 DOM 里合法的移除路径在测试里抛错。
+  removeAttribute(k){ delete this.attrs[k]; }
   addEventListener(type,fn){ (this.listeners[type]??=[]).push(fn); }
-  appendChild(c){ this.children.push(c); }
-  removeChild(c){ this.children=this.children.filter(x=>x!==c); }
+  appendChild(c){ c.parentNode=this; this.children.push(c); return c; }
+  removeChild(c){ this.children=this.children.filter(x=>x!==c); if(c.parentNode===this) c.parentNode=null; return c; }
+  // 标准 ChildNode.remove()：script.js 在复制兜底路径里用它摘掉临时 textarea。
+  remove(){ if(this.parentNode) this.parentNode.removeChild(this); }
   select(){ this.selected=true; }
 }
 function ev(extra={}){ return {preventDefault(){}, target:null, dataTransfer:null, ...extra}; }
 function response(ok,status,data,jsonError=false){ return {ok,status, async json(){ if(jsonError) throw new Error('bad json'); return data; }}; }
 
 function setup(overrides={}){
-  const ids=['transcriptionForm','audioFile','audioFileLabel','fileSummary','fileNameDisplay','fileMetaDisplay','submitBtn','statusMessage','workspaceStatus','resultContent','emptyState','activeViewLabel','resultStats','transcriptionResult','copyBtn','recalibrateBtn','summarizeBtn','generateNotesBtn','sourceTab','summaryTab','notesTab'];
+  const ids=['transcriptionForm','audioFile','audioFileLabel','fileSummary','fileNameDisplay','fileMetaDisplay','submitBtn','statusMessage','workspaceStatus','resultContent','emptyState','activeViewLabel','resultStats','transcriptionResult','copyBtn','recalibrateBtn','summarizeBtn','generateNotesBtn','sourceTab','summaryTab','notesTab','footView','footChars'];
   const els=Object.fromEntries(ids.map(id=>[id,new El(id)]));
   for(const id of ['submitBtn','copyBtn','recalibrateBtn','summarizeBtn','generateNotesBtn']){ els[id]._label=new El(); els[id]._label.textContent={submitBtn:'开始转录',copyBtn:'复制',recalibrateBtn:'重新校准',summarizeBtn:'生成摘要',generateNotesBtn:'生成笔记'}[id]; }
   els.sourceTab.dataset.view='source'; els.summaryTab.dataset.view='summary'; els.notesTab.dataset.view='notes';
@@ -33,7 +38,7 @@ function setup(overrides={}){
   const workspace=new El('workspace');
   let domReady;
   globalThis.document={body,getElementById:id=>els[id],querySelector:s=>s==='.workspace'?workspace:null,addEventListener:(t,f)=>{if(t==='DOMContentLoaded')domReady=f;},createElement:()=>new El(),execCommand:()=>true};
-  globalThis.window={isSecureContext:true,setTimeout:(f)=>{f(); return 1;}};
+  globalThis.window={isSecureContext:true,setTimeout:(f)=>{f(); return 1;},clearTimeout:()=>{}};
   Object.defineProperty(globalThis,'navigator',{value:{clipboard:{writeText:async()=>{}}},writable:true,configurable:true});
   globalThis.FormData=class{constructor(){this.items=[];}append(k,v){this.items.push([k,v]);}};
   globalThis.DataTransfer=overrides.dataTransferThrows ? class{constructor(){throw new Error('no DataTransfer')}} : class{constructor(){const arr=[];this.items={add:x=>arr.push(x)};this.files=arr;}};
@@ -134,4 +139,48 @@ test('configuration-disabled, fallback-label, MB-size, and drop-fallback paths',
   assert.match(els.recalibrateBtn.title,/尚未配置/);
   assert.match(els.summarizeBtn.title,/尚未配置/);
   assert.match(els.generateNotesBtn.title,/尚未配置/);
+});
+
+// D1 回归：busy 期间通过 form.requestSubmit()/回车 重复提交，不得重复请求上游。
+// 按钮 disabled 只挡鼠标点击，原生表单提交路径不经过按钮，必须由提交处理器自己守。
+test('busy 期间重复提交只发一次请求（requestSubmit 绕过按钮 disabled）', async()=>{
+  const {els}=setup();
+  const file={name:'ok.wav',size:2048};
+  await fire(els.audioFile,'change',ev({target:{files:[file]}}));
+
+  let fetchCalls=0;
+  const pendingResolvers=[];
+  globalThis.fetch=()=>{ fetchCalls+=1; return new Promise(resolve=>{ pendingResolvers.push(resolve); }); };
+  const releaseAll=data=>{ pendingResolvers.splice(0).forEach(resolve=>resolve(data)); };
+
+  // 首轮提交：同步进入 busy，然后挂在 fetch 上
+  const firstSubmit=fire(els.transcriptionForm,'submit',ev());
+  assert.equal(fetchCalls,1);
+  assert.equal(els.submitBtn.disabled,true);
+  assert.equal(document.body.dataset.stage,'busy');
+
+  // 模拟 requestSubmit()/回车：不经过 submitBtn.disabled 的原生提交路径
+  const extraSubmits=[
+    fire(els.transcriptionForm,'submit',ev()),
+    fire(els.transcriptionForm,'submit',ev()),
+    fire(els.transcriptionForm,'submit',ev()),
+  ];
+  // 先断言再 await：无守卫的实现会在这里直接失败，而不是把用例挂死。
+  assert.equal(fetchCalls,1,'busy 期间重复提交必须被提交处理器拦下');
+  await Promise.all(extraSubmits);
+
+  releaseAll(response(true,200,{status:'success',transcription:'cal',raw_transcription:'raw',calibration_message:'ok',is_calibrated:true}));
+  await firstSubmit;
+  assert.equal(fetchCalls,1);
+  assert.equal(els.transcriptionResult.textContent,'cal');
+  assert.equal(els.submitBtn.disabled,false);
+  assert.equal(document.body.dataset.stage,'done');
+
+  // done 态再次提交必须能发新请求：守卫不能变成永久锁
+  const secondSubmit=fire(els.transcriptionForm,'submit',ev());
+  assert.equal(fetchCalls,2,'busy 结束后必须能再次提交');
+  releaseAll(response(true,200,{status:'success',transcription:'cal2',raw_transcription:'raw',calibration_message:'ok',is_calibrated:true}));
+  await secondSubmit;
+  assert.equal(fetchCalls,2);
+  assert.equal(els.transcriptionResult.textContent,'cal2');
 });

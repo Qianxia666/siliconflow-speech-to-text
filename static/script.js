@@ -33,8 +33,11 @@ document.addEventListener('DOMContentLoaded', function() {
     const sourceTab = document.getElementById('sourceTab');
     const summaryTab = document.getElementById('summaryTab');
     const notesTab = document.getElementById('notesTab');
+    const footView = document.getElementById('footView');
+    const footChars = document.getElementById('footChars');
     const viewTabs = [sourceTab, summaryTab, notesTab];
     const resultsWorkspace = document.querySelector('.workspace');
+    const railPanel = document.querySelector('.rail');
 
     const featureConfigured = {
         s2t: document.body.dataset.s2tConfigured === 'true',
@@ -56,6 +59,14 @@ document.addEventListener('DOMContentLoaded', function() {
     let notesText = '';
     let activeView = 'source';
     let busy = false;
+    let copyResetTimer = null;
+
+    // 判断“是否有可见文本”时不复制整串内容（25 万字文本的 trim() 会额外分配一份副本）。
+    const BLANK_TEXT_PATTERN = /^\s*$/;
+
+    function hasVisibleText(text) {
+        return typeof text === 'string' && !BLANK_TEXT_PATTERN.test(text);
+    }
 
     function getButtonLabel(button) {
         const label = button.querySelector('[data-button-label]');
@@ -83,27 +94,68 @@ document.addEventListener('DOMContentLoaded', function() {
         return extension ? extension.toUpperCase() : '音频';
     }
 
-    function updateStatus(message, type) {
-        statusMessage.textContent = message || '';
+    // D7：error 必须 assertive，success/info 保持 polite（语义不变）。
+    // 实现选择：单一活区 + 动态 aria-live，而不是动态加 role="alert"，原因：
+    //   1) role 在运行时切换会被部分读屏器（NVDA/JAWS 的 role 缓存）当成「新区域重新注册」，
+    //      切回 polite 时反而可能丢播报；aria-live 的显式值按 ARIA 1.2 覆盖 role="status" 的
+    //      隐式 polite，语义精确、只有一个区域、aria-describedby 的引用目标也保持稳定。
+    //   2) 活区结点自首屏就存在于 DOM，且只在 hidden=false 之后才写入文本——文本插入的那一刻
+    //      区域必须在无障碍树里，否则部分读屏器整条不播。
+    const STATUS_LIVE_LEVEL = { error: 'assertive', success: 'polite', info: 'polite' };
+    let invalidControl = null;
+    let statusSeq = 0;
+
+    // 错误归属：aria-invalid 只挂在「用户需要修的那个控件」上，其余一律摘掉。
+    function markInvalidControl(control) {
+        if (invalidControl && invalidControl !== control
+            && typeof invalidControl.removeAttribute === 'function') {
+            invalidControl.removeAttribute('aria-invalid');
+        }
+        invalidControl = control || null;
+        if (invalidControl) {
+            invalidControl.setAttribute('aria-invalid', 'true');
+        }
+    }
+
+    function updateStatus(message, type, source) {
+        const nextMessage = message || '';
+        const isError = Boolean(nextMessage) && type === 'error';
+        statusSeq += 1;
+        // 强度先落地，再写文本：读屏器在文本插入的瞬间读取活区属性。
+        statusMessage.setAttribute('aria-live', STATUS_LIVE_LEVEL[type] || 'polite');
         statusMessage.className = 'status-message';
-        if (!message || !type) {
+        markInvalidControl(isError ? source : null);
+        if (!nextMessage || !type) {
+            statusMessage.textContent = '';
             statusMessage.hidden = true;
             return;
         }
         statusMessage.classList.add(type);
         statusMessage.hidden = false;
+        if (statusMessage.textContent === nextMessage) {
+            // 同一条消息连续出现两次（例如重试同样失败）：DOM 文本没有变化，活区默认不二次播报。
+            // 先清空再在下一个任务写回，并用序号防止延迟写回覆盖更新的消息。
+            const seq = statusSeq;
+            statusMessage.textContent = '';
+            window.setTimeout(function() {
+                if (seq === statusSeq) statusMessage.textContent = nextMessage;
+            }, 0);
+            return;
+        }
+        statusMessage.textContent = nextMessage;
     }
 
     function updateWorkspaceStatus() {
+        const hasResult = hasVisibleText(currentCalibratedText);
         document.body.dataset.stage = busy ? 'busy'
-            : currentCalibratedText.trim() ? 'done'
+            : hasResult ? 'done'
             : selectedFile ? 'ready' : 'idle';
         if (busy) {
             workspaceStatus.textContent = '正在处理';
             workspaceStatus.dataset.state = 'busy';
             return;
         }
-        if (currentCalibratedText.trim()) {
+        if (hasResult) {
             workspaceStatus.textContent = '处理完成';
             workspaceStatus.dataset.state = 'done';
             return;
@@ -123,39 +175,59 @@ document.addEventListener('DOMContentLoaded', function() {
         return currentCalibratedText;
     }
 
+    // 统计码点数量（代理对算 1 个字符），不通过 Array.from 复制整份文本。
+    // 结果按文本内容缓存，renderView/updateButtons 一次渲染里会反复问同一个字符串。
+    const charCountCache = new Map();
+    const CHAR_COUNT_CACHE_LIMIT = 8;
+
     function countCharacters(text) {
-        return Array.from(text).length;
+        if (!text) return 0;
+        const cached = charCountCache.get(text);
+        if (cached !== undefined) return cached;
+        let count = 0;
+        for (let index = 0; index < text.length; index += 1) {
+            const code = text.charCodeAt(index);
+            if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+                const next = text.charCodeAt(index + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+            }
+            count += 1;
+        }
+        if (charCountCache.size >= CHAR_COUNT_CACHE_LIMIT) charCountCache.clear();
+        charCountCache.set(text, count);
+        return count;
     }
 
     function updateButtons() {
-        const hasSource = Boolean(currentCalibratedText.trim());
+        const hasSource = hasVisibleText(currentCalibratedText);
         const rawWithinLimit = countCharacters(currentRawTranscription) <= MAX_TEXT_CHARS;
         const sourceWithinLimit = countCharacters(currentCalibratedText) <= MAX_TEXT_CHARS;
         submitBtn.disabled = busy || !selectedFile || !featureConfigured.s2t;
-        recalibrateBtn.disabled = busy || !featureConfigured.calibration || !currentRawTranscription.trim() || !rawWithinLimit;
+        recalibrateBtn.disabled = busy || !featureConfigured.calibration || !hasVisibleText(currentRawTranscription) || !rawWithinLimit;
         summarizeBtn.disabled = busy || !featureConfigured.summary || !hasSource || !sourceWithinLimit;
         generateNotesBtn.disabled = busy || !featureConfigured.notes || !hasSource || !sourceWithinLimit;
-        copyBtn.disabled = busy || !getDisplayedText().trim();
+        copyBtn.disabled = busy || !hasVisibleText(getDisplayedText());
         sourceTab.disabled = !hasSource;
-        summaryTab.disabled = !summaryText.trim();
-        notesTab.disabled = !notesText.trim();
+        summaryTab.disabled = !hasVisibleText(summaryText);
+        notesTab.disabled = !hasVisibleText(notesText);
         updateWorkspaceStatus();
     }
 
     function renderView(view) {
-        if (view === 'summary' && !summaryText.trim()) return;
-        if (view === 'notes' && !notesText.trim()) return;
-        if (view === 'source' && !currentCalibratedText.trim()) {
-            activeView = 'source';
-        } else {
-            activeView = view;
-        }
+        if (view === 'summary' && !hasVisibleText(summaryText)) return;
+        if (view === 'notes' && !hasVisibleText(notesText)) return;
+        // 未知视图名回退到原文，避免 activeView 变成没有标签的值。
+        activeView = viewLabels[view] ? view : 'source';
 
         const displayedText = getDisplayedText();
-        const hasText = Boolean(displayedText.trim());
+        const charCount = countCharacters(displayedText);
+        const hasText = hasVisibleText(displayedText);
         transcriptionResult.textContent = displayedText;
         activeViewLabel.textContent = viewLabels[activeView];
-        resultStats.textContent = `${countCharacters(displayedText).toLocaleString('zh-CN')} 字符`;
+        resultStats.textContent = `${charCount.toLocaleString('zh-CN')} 字符`;
+        // 页脚与结果区在同一次渲染里更新，不再靠观察者二次回读 DOM。
+        footView.textContent = viewLabels[activeView];
+        footChars.textContent = charCount.toLocaleString('zh-CN');
         emptyState.hidden = hasText;
         resultContent.hidden = !hasText;
 
@@ -183,9 +255,42 @@ document.addEventListener('DOMContentLoaded', function() {
         summaryText = '';
         notesText = '';
         activeView = 'source';
+        if (copyResetTimer !== null) {
+            window.clearTimeout(copyResetTimer);
+            copyResetTimer = null;
+        }
         setButtonLabel(copyBtn, '复制');
         copyBtn.classList.remove('copied-success', 'copied-error');
         renderView('source');
+    }
+
+    // D4：把焦点移交给工作区。落点选 #workspace（main landmark），不选 #statusMessage：
+    //   1) #workspace 已有 aria-labelledby="workspaceTitle" + tabindex="-1"，
+    //      读屏会播报「转录工作区 主区域」，语义清楚，且不进 Tab 序、不破坏顺序；
+    //   2) #statusMessage 是 aria-live="polite" 活区，程序化聚焦会让同一句话被
+    //      「活区播报 + 聚焦播报」读两遍；
+    //   3) #statusMessage 在无消息时是 hidden，聚焦隐藏元素会静默失败、焦点继续留在
+    //      BODY —— 那正是本缺陷，落点必须永远可见；#workspace 永远可见。
+    // 焦点环交给 style.css:1208 的 [tabindex]:focus-visible：键盘提交亮环，鼠标提交不亮。
+    function moveFocusToWorkspace() {
+        if (typeof resultsWorkspace.focus !== 'function') return false;
+        resultsWorkspace.focus();
+        return document.activeElement === resultsWorkspace;
+    }
+
+    // D4 配套（同一根因：busy 期间整页可停点消失）：768 档左轨 aside.rail 是
+    // overflow-y:auto 的滚动容器（实测 scrollHeight 570/644 > clientHeight 349）。
+    // 闲时它内部还有 INPUT#audioFile 可聚焦，键盘能进去滚；setBusy(true) 把文件输入
+    // 与提交按钮一起 disabled 后，滚动容器里一个可聚焦后代都不剩，键盘用户既进不去也
+    // 滚不动，axe 直接报 scrollable-region-focusable(serious)@aside。
+    // 按「真的溢出才进 Tab 序」同步 tabindex：溢出的档位（768）补 0，不溢出的档位
+    // （375 overflow:visible / 1440 scrollHeight==clientHeight）保持 -1，不制造空停点。
+    // 只在 load 与每次 setBusy 切换时重算：溢出与否真正致命的时刻就是 busy 期间，
+    // 而那次重算一定发生在提交当下，窗口尺寸的后续变化会在下一次提交时被校正。
+    function syncRailScrollability() {
+        if (!railPanel) return;
+        const overflowing = railPanel.scrollHeight > railPanel.clientHeight + 1;
+        railPanel.tabIndex = overflowing ? 0 : -1;
     }
 
     function setBusy(nextBusy) {
@@ -194,7 +299,13 @@ document.addEventListener('DOMContentLoaded', function() {
         audioFileLabel.classList.toggle('is-disabled', nextBusy);
         transcriptionForm.setAttribute('aria-busy', String(nextBusy));
         resultsWorkspace.setAttribute('aria-busy', String(nextBusy));
+        // D4 配套：busy 期间表单与工作区按钮全部 disabled，整页没有可停点，键盘用户
+        // 按 Tab 只会在页首两个链接间打转。把状态消息在忙时放进 Tab 序（tabIndex 0），
+        // 忙完退回 -1，静态页面不产生多余停点。role/aria-live 值一律不动（属 D7 范围）。
+        statusMessage.tabIndex = nextBusy ? 0 : -1;
         updateButtons();
+        // 按钮文案变化会改变左轨内容高度，busy 前后各校一次滚动容器是否还需进 Tab 序。
+        syncRailScrollability();
     }
 
     function extractErrorMessage(data, fallback) {
@@ -219,10 +330,10 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function handleTranscriptionSuccess(data, operationType) {
-        if (typeof data.transcription !== 'string' || !data.transcription.trim()) {
+        if (!hasVisibleText(data.transcription)) {
             throw new Error(`${operationType}返回了空文本`);
         }
-        if (typeof data.raw_transcription === 'string' && data.raw_transcription.trim()) {
+        if (hasVisibleText(data.raw_transcription)) {
             currentRawTranscription = data.raw_transcription;
         }
         currentCalibratedText = data.transcription;
@@ -254,7 +365,7 @@ document.addEventListener('DOMContentLoaded', function() {
             audioFileInput.value = '';
             fileSummary.hidden = true;
             audioFileLabel.classList.remove('has-file');
-            updateStatus('音频文件不能为空。', 'error');
+            updateStatus('音频文件不能为空。', 'error', audioFileInput);
             updateButtons();
             return;
         }
@@ -263,7 +374,7 @@ document.addEventListener('DOMContentLoaded', function() {
             audioFileInput.value = '';
             fileSummary.hidden = true;
             audioFileLabel.classList.remove('has-file');
-            updateStatus(`音频文件过大，最大支持 ${MAX_UPLOAD_MB} MB。`, 'error');
+            updateStatus(`音频文件过大，最大支持 ${MAX_UPLOAD_MB} MB。`, 'error', audioFileInput);
             updateButtons();
             return;
         }
@@ -316,21 +427,35 @@ document.addEventListener('DOMContentLoaded', function() {
 
     transcriptionForm.addEventListener('submit', async function(event) {
         event.preventDefault();
+        // form.requestSubmit() / 输入框回车都不经过 submitBtn.disabled，
+        // 必须在提交处理器里自己守一道，否则 busy 期间会重复打上游接口。
+        if (busy) return;
         if (!selectedFile) {
-            updateStatus('未选择音频文件。', 'error');
+            updateStatus('未选择音频文件。', 'error', audioFileInput);
             return;
         }
         if (!featureConfigured.s2t) {
-            updateStatus('语音转录服务尚未配置。', 'error');
+            updateStatus('语音转录服务尚未配置。', 'error', submitBtn);
             return;
         }
 
         const formData = new FormData();
         formData.append('audio_file', selectedFile);
         const originalText = getButtonLabel(submitBtn);
+        // D4：setBusy(true) 会同时 disabled #submitBtn 与 #audioFile，浏览器把焦点
+        // 抛回 BODY，键盘用户在转录期间失去位置。只接管「本来就该是我们的」焦点：
+        // 提交按钮 / 文件输入 / 已经掉到 body（Safari 点按钮不聚焦）。用户此刻若把
+        // 焦点放在别处（例如页首链接），一律不抢。
+        const focusWillBeLost = document.activeElement === submitBtn
+            || document.activeElement === audioFileInput
+            || document.activeElement === document.body;
         updateStatus('正在上传并转录音频...', 'info');
         setBusy(true);
         setButtonLabel(submitBtn, '转录中');
+        // 放在 setBusy 之后：此时 disabled 已生效、焦点要么已被浏览器抛回 BODY、要么
+        // 仍是待禁用的按钮，两种情况下都从「丢失状态」接管到工作区；busy 结束时
+        // 不回调到 submitBtn（不抢焦点，保持用户下一步 Tab 的连续性）。
+        if (focusWillBeLost) moveFocusToWorkspace();
 
         try {
             const data = await fetchJson('/api/transcribe', { method: 'POST', body: formData });
@@ -341,7 +466,7 @@ document.addEventListener('DOMContentLoaded', function() {
         } catch (error) {
             console.error('转录错误:', error);
             clearResults();
-            updateStatus(`转录失败: ${error.message}`, 'error');
+            updateStatus(`转录失败: ${error.message}`, 'error', submitBtn);
         } finally {
             setButtonLabel(submitBtn, originalText);
             setBusy(false);
@@ -349,7 +474,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     recalibrateBtn.addEventListener('click', async function() {
-        if (!currentRawTranscription.trim()) {
+        if (!hasVisibleText(currentRawTranscription)) {
             updateStatus('没有可校准的原始转录。', 'info');
             return;
         }
@@ -370,7 +495,7 @@ document.addEventListener('DOMContentLoaded', function() {
             handleTranscriptionSuccess(data, '重新校准');
         } catch (error) {
             console.error('重新校准错误:', error);
-            updateStatus(`重新校准失败: ${error.message}`, 'error');
+            updateStatus(`重新校准失败: ${error.message}`, 'error', recalibrateBtn);
         } finally {
             setButtonLabel(recalibrateBtn, originalText);
             setBusy(false);
@@ -378,7 +503,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     summarizeBtn.addEventListener('click', async function() {
-        if (!currentCalibratedText.trim()) {
+        if (!hasVisibleText(currentCalibratedText)) {
             updateStatus('没有可生成摘要的文本。', 'info');
             return;
         }
@@ -393,7 +518,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ text_to_summarize: currentCalibratedText })
             });
-            if (typeof data.summary !== 'string' || !data.summary.trim()) {
+            if (!hasVisibleText(data.summary)) {
                 throw new Error('服务未返回有效摘要。');
             }
             summaryText = data.summary;
@@ -401,8 +526,8 @@ document.addEventListener('DOMContentLoaded', function() {
             updateStatus('摘要已生成。', 'success');
         } catch (error) {
             console.error('生成摘要错误:', error);
-            updateStatus(`摘要生成失败: ${error.message}`, 'error');
-            renderView('source');
+            // 失败时保留用户当前所在视图，只提示错误，不强行跳回原文。
+            updateStatus(`摘要生成失败: ${error.message}`, 'error', summarizeBtn);
         } finally {
             setButtonLabel(summarizeBtn, summaryText ? '重新生成摘要' : originalText);
             setBusy(false);
@@ -410,7 +535,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     generateNotesBtn.addEventListener('click', async function() {
-        if (!currentCalibratedText.trim()) {
+        if (!hasVisibleText(currentCalibratedText)) {
             updateStatus('没有可生成笔记的文本。', 'info');
             return;
         }
@@ -425,7 +550,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ text_to_process: currentCalibratedText })
             });
-            if (typeof data.notes !== 'string' || !data.notes.trim()) {
+            if (!hasVisibleText(data.notes)) {
                 throw new Error('服务未返回有效笔记。');
             }
             notesText = data.notes;
@@ -433,8 +558,7 @@ document.addEventListener('DOMContentLoaded', function() {
             updateStatus('笔记已生成。', 'success');
         } catch (error) {
             console.error('生成笔记错误:', error);
-            updateStatus(`笔记生成失败: ${error.message}`, 'error');
-            renderView('source');
+            updateStatus(`笔记生成失败: ${error.message}`, 'error', generateNotesBtn);
         } finally {
             setButtonLabel(generateNotesBtn, notesText ? '重新生成笔记' : originalText);
             setBusy(false);
@@ -457,24 +581,29 @@ document.addEventListener('DOMContentLoaded', function() {
         textarea.style.position = 'fixed';
         textarea.style.opacity = '0';
         document.body.appendChild(textarea);
-        textarea.select();
         let copied = false;
         try {
+            textarea.select();
             copied = document.execCommand('copy');
         } catch (_error) {
             copied = false;
+        } finally {
+            // 无论复制成功与否都要摘掉临时节点，否则失败路径会往 DOM 里堆 textarea。
+            textarea.remove();
         }
-        document.body.removeChild(textarea);
         if (!copied) throw new Error('浏览器不支持复制操作');
     }
 
     copyBtn.addEventListener('click', async function() {
         const textToCopy = getDisplayedText();
-        if (!textToCopy.trim()) {
+        if (!hasVisibleText(textToCopy)) {
             updateStatus('当前视图没有可复制的内容。', 'info');
             return;
         }
 
+        if (copyResetTimer !== null) {
+            window.clearTimeout(copyResetTimer);
+        }
         copyBtn.classList.remove('copied-success', 'copied-error');
         try {
             await writeToClipboard(textToCopy);
@@ -485,9 +614,10 @@ document.addEventListener('DOMContentLoaded', function() {
             setButtonLabel(copyBtn, '复制失败');
             copyBtn.classList.add('copied-error');
         }
-        window.setTimeout(function() {
+        copyResetTimer = window.setTimeout(function() {
             setButtonLabel(copyBtn, '复制');
             copyBtn.classList.remove('copied-success', 'copied-error');
+            copyResetTimer = null;
         }, 2000);
     });
 
@@ -506,4 +636,5 @@ document.addEventListener('DOMContentLoaded', function() {
 
     clearResults();
     updateButtons();
+    syncRailScrollability();
 });

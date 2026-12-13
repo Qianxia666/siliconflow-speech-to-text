@@ -7,3 +7,4 @@ venv/
 .env.*
 !.env.example
 *.log
+.ruff_cache/

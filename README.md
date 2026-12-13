@@ -1,4 +1,4 @@
-# Speech-To-Text 音频转录校准工具
+# 声稿 · 音频转录台（Speech-To-Text 音频转录校准工具）
 
 > 上传一段录音，一次完成「语音转录 → 文本校准 → 摘要 / 学术笔记」。
 
@@ -218,7 +218,7 @@ python app.py
 启动成功时终端会显示类似内容：
 
 ```text
-服务器正在启动，监听 http://0.0.0.0:5000
+服务器正在启动，监听 http://127.0.0.1:5000
 ```
 
 此时不要关闭终端，打开浏览器访问 <http://127.0.0.1:5000/>。需要停止服务时，在终端按 `Ctrl + C`。
@@ -324,7 +324,7 @@ docker run -d --name speech-to-text --env-file .env -p 5000:5000 speech-to-text
 - `-d`：在后台运行，不占用当前终端。
 - `--name speech-to-text`：给容器起名，方便后续管理。
 - `--env-file .env`：读取刚才填写的配置。
-- `-p 5000:5000`：把电脑的 5000 端口映射到容器的 5000 端口。
+- `-p 5000:5000`：把电脑的 5000 端口映射到容器的 5000 端口。镜像内已内置 `HOST=0.0.0.0`（否则容器内回环地址无法被 `-p` 转发）；只在本机使用建议写成 `-p 127.0.0.1:5000:5000`，不要把无鉴权的 `/api/*` 暴露到局域网。
 
 确认容器正在运行：
 
@@ -457,8 +457,11 @@ docker compose down            # 停止并删除
 | 变量 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `PORT` | 否 | `5000` | 服务监听端口（`1`–`65535`） |
+| `HOST` | 否 | `127.0.0.1`（Docker 镜像为 `0.0.0.0`） | 服务监听地址；直接运行默认仅本机可访问，Docker 镜像必须监听所有网卡才能被 `-p` 转发。需 LAN/外部访问时显式设值；`0.0.0.0`、`::` 或 `*` 会监听所有网卡并在启动时告警。`/api/*` 无 token 鉴权，公网部署须使用反向代理与访问控制；域名访问需把域名写入 `ALLOWED_ORIGIN_HOSTS`。`/v1/*` 由 `API_ACCESS_TOKEN` 保护。 |
+| `ALLOWED_ORIGIN_HOSTS` | 否 | 空 | 额外允许调用 `/api/*` 的浏览器来源主机名（逗号分隔）。用域名/反向代理访问时必须配置；回环地址与 IP 直连默认允许。 |
 | `MAX_UPLOAD_MB` | 否 | `100` | 单个音频上传上限，单位 MB（`1`–`1024`） |
 | `MAX_TEXT_CHARS` | 否 | `250000` | 单次文本处理字符上限（`1000`–`5000000`） |
+| `RATE_LIMIT_PER_MINUTE` | 否 | `60` | 每个客户端地址每分钟允许的 `/api/*` 与 `/v1/*` 请求数；`0` 表示关闭限流 |
 | `API_TIMEOUT_SECONDS` | 否 | `300` | 上游请求超时时间，单位秒（`5`–`1800`） |
 | `RETRY_ATTEMPTS` | 否 | `3` | 上游失败重试次数（`1`–`10`） |
 | `RETRY_BACKOFF_SECONDS` | 否 | `2` | 线性退避基数，单位秒（`1`–`60`） |
@@ -482,7 +485,7 @@ docker compose down            # 停止并删除
 - **讲座 / 课程整理**：转录 + 校准，再生成结构化学术笔记。
 - **快速出稿**：仅配置 `S2T_API_KEY`，直接获取原始文字稿。
 
-> **安全提示**：Web 页面与 `/api/*` 接口未内置登录鉴权。如需公网访问，请通过反向代理、访问控制或仅监听内网地址来保护；`/v1/*` 接口由 `API_ACCESS_TOKEN` 保护。
+> **安全提示**：Web 页面与 `/api/*` 接口未内置登录鉴权。如需公网访问，请通过反向代理、访问控制或仅监听内网地址来保护；`/v1/*` 接口由 `API_ACCESS_TOKEN` 保护。服务内置按客户端地址的请求限流（`RATE_LIMIT_PER_MINUTE`，默认 60 次/分钟，`0` 表示关闭），超限返回 `429` 与 `Retry-After`；经反向代理部署时该地址会统一为代理地址，此时请在代理层限流或调低该值。详见 [SECURITY.md](SECURITY.md)。
 
 ## API 接口
 
@@ -537,7 +540,9 @@ docker compose down            # 停止并删除
 | --- | --- | --- |
 | `file` | 是 | 音频文件 |
 | `model` | 是 | `s2t-calibrated` 或 `s2t-summarized` |
-| `response_format` | 否 | `json`（默认）、`text` 或 `verbose_json`；`text` 返回纯文本，其余返回 JSON |
+| `response_format` | 否 | `json`（默认）、`text` 或 `verbose_json`；`text` 返回纯文本；`json` 返回 `{"text": ...}`；`verbose_json` 额外附带 `task` / `language` / `segments`，上游返回时长时才带 `duration` |
+
+`verbose_json` 说明：`segments`（含 `start` / `end` / `text` 的分段列表）与 `duration` 直接透传上游 S2T 服务的返回。若使用不支持分段的模型（如默认的 `FunAudioLLM/SenseVoiceSmall`），上游不提供时间戳，此时 `segments` 为空数组、不返回 `duration`，服务不会伪造时间轴。
 
 示例：
 
@@ -624,21 +629,43 @@ ruff format --check .
 
 ```text
 .
-├── app.py                  # Flask 应用：路由与转录、校准、摘要、笔记处理
+├── app.py                               # Flask 应用：路由与转录、校准、摘要、笔记处理
 ├── templates/
-│   └── index.html          # Web 界面模板
+│   └── index.html                       # Web 界面模板
 ├── static/
-│   ├── script.js           # 前端交互逻辑
-│   ├── style.css           # 样式
-│   └── favicon.svg         # 站点图标
+│   ├── script.js                        # 前端交互逻辑
+│   ├── style.css                        # 样式
+│   └── favicon.svg                      # 站点图标
 ├── tests/
-│   ├── test_app.py         # 后端单元测试
-│   └── frontend.test.mjs   # 前端逻辑测试
-├── .env.example            # 环境变量示例
+│   ├── test_app.py                      # 后端与模板契约测试
+│   ├── test_rate_limit.py               # 限流行为测试
+│   ├── test_cross_site_guard.py         # 跨站请求防护测试
+│   ├── test_a11y_probe_round2.py        # 未命名控件口径守卫（4 用例）
+│   ├── test_docs_consistency_round2.py  # README / 命令块 / PR 模板一致性（11 用例）
+│   ├── test_startup_host.py             # HOST 默认值与启动横幅安全回归（7 用例）
+│   └── frontend.test.mjs                # 前端逻辑测试（node --test）
+├── scripts/
+│   └── browser_walkthrough.py           # 多断点渲染 + 七态走查（判定式，失败退出码 1）
+├── tools/
+│   └── browser_walkthrough.py           # 可访问性事实观测脚本（只输出数字，退出码恒 0）
+├── .github/
+│   ├── workflows/ci.yml                 # CI：unittest / node / ruff check + format / pip-audit
+│   ├── ISSUE_TEMPLATE/                  # Issue 模板与联系入口
+│   ├── PULL_REQUEST_TEMPLATE.md         # PR 模板（仓库唯一一份）
+│   └── dependabot.yml                   # pip / github-actions / docker 每周升级
+├── README.md                            # 本文件：定位 / 安装 / 用法
+├── .dockerignore                        # Docker 构建上下文排除清单
+├── .env.example                         # 环境变量示例
+├── .gitignore                           # Git 忽略清单
 ├── Dockerfile
 ├── requirements.txt
 ├── requirements-dev.txt
-└── ruff.toml
+├── ruff.toml
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── CODE_OF_CONDUCT.md
+└── LICENSE
 ```
 
 ## 常见问题
@@ -708,6 +735,36 @@ Linux 下在命令前加 `sudo`，或按 Docker 文档把当前用户加入 `doc
 **长文本被拒绝处理？**
 
 单次文本上限由 `MAX_TEXT_CHARS` 控制（默认 250,000 字符）。调大前请评估所使用模型的上下文窗口与服务器内存。
+
+## 参与贡献
+
+**提 Issue**
+
+用 [Bug 反馈](.github/ISSUE_TEMPLATE/bug_report.yml) 或 [功能建议](.github/ISSUE_TEMPLATE/feature_request.yml) 模板，写清版本（见 [`CHANGELOG.md`](CHANGELOG.md) 顶部）、复现步骤、期望结果与实际结果。贴日志或截图前请删掉 `API_ACCESS_TOKEN`、SiliconFlow API Key、含他人可识别身份的音频与转录文本。
+
+**提 PR**
+
+先开 Issue 说清动机，再从 `main` 切 `fix/…`、`feat/…` 分支；PR 描述按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 填写，命令输出贴原文，不写「已测试」。
+
+**代码风格与测试**
+
+后端是单文件 `app.py`（路由 + 任务编排），前端在 `templates/` 与 `static/`，无构建步骤；Python 3.11，注释与用户可见文案用中文。ruff 口径钉在 [`ruff.toml`](ruff.toml)。提交前跑：
+
+```bash
+python -m compileall -q app.py tests
+python -m unittest discover -v
+node --test tests/frontend.test.mjs
+ruff check .
+ruff format --check .
+```
+
+最后两条与 CI 的 lint job 完全同源：`ruff check .` 必须输出 `All checks passed!`，`ruff format --check .` 必须输出 `N files already formatted`；任何一条报红都等于 CI 会红，不要只跑 `ruff check`。
+
+当前快照实测：`Ran 86 tests ... OK`、`node --test` 输出 `# pass 4`、`ruff check .` 输出 `All checks passed!`。前端改动请覆盖 loading / empty / error 三态，并保持键盘可达与可见焦点。
+
+**行为准则**
+
+参与 issue、PR、评审与讨论即视为同意遵守 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)。行为准则事件不要写成公开细节，请按该文件的报告入口提交；安全问题不要开公开 issue，请按 [`SECURITY.md`](SECURITY.md) 私密上报。
 
 ## 更新日志
 

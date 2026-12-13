@@ -3,7 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#111316">
+    <meta name="theme-color" content="#101215">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="声稿 · 本地音频转录台：拖入录音即可生成逐字稿，可选用文本校准、智能摘要与结构笔记。">
     <title>声稿 · 音频转录台</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
@@ -16,6 +18,8 @@
     data-calibration-configured="{{ 'true' if calibration_configured else 'false' }}"
     data-summary-configured="{{ 'true' if summary_configured else 'false' }}"
     data-notes-configured="{{ 'true' if notes_configured else 'false' }}">
+
+<a class="skip-link" href="#workspace">跳到转录工作区</a>
 
 <header class="deck-bar">
     <div class="deck-id">
@@ -60,7 +64,7 @@
                     <span>MP3 · WAV · M4A · FLAC</span>
                 </span>
             </label>
-            <input type="file" id="audioFile" name="audio_file" accept="audio/*" required class="visually-hidden">
+            <input type="file" id="audioFile" name="audio_file" accept="audio/*" required aria-describedby="statusMessage" class="visually-hidden">
 
             <div id="fileSummary" class="clip" hidden>
                 <span class="clip-bar" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
@@ -71,7 +75,7 @@
                 <span class="clip-state">就绪</span>
             </div>
 
-            <button type="submit" id="submitBtn" class="run-btn" disabled>
+            <button type="submit" id="submitBtn" class="run-btn" aria-describedby="statusMessage" disabled>
                 <span data-button-label>开始转录</span>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M5 12h13"></path><path d="m12 5 7 7-7 7"></path>
@@ -104,7 +108,10 @@
         <p class="rail-foot">文本处理上限 {{ max_text_chars }} 字符</p>
     </aside>
 
-    <main class="workspace stage" aria-labelledby="workspaceTitle">
+    <main id="workspace" class="workspace stage" data-testid="workspace" aria-labelledby="workspaceTitle" tabindex="-1">
+        <noscript>
+            <p class="status-message error">本页依赖 JavaScript 完成上传、转录与结果展示，请启用 JavaScript 后重新加载。</p>
+        </noscript>
         <div class="stage-head">
             <div class="stage-title">
                 <h2 id="workspaceTitle">转录工作区</h2>
@@ -112,20 +119,20 @@
             </div>
 
             <div class="stage-ops">
-                <button type="button" id="recalibrateBtn" class="op" disabled>
+                <button type="button" id="recalibrateBtn" class="op" aria-describedby="statusMessage" disabled>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M21 12a9 9 0 0 0-15.5-6.2L3 8"></path><path d="M3 3v5h5"></path>
                         <path d="M3 12a9 9 0 0 0 15.5 6.2L21 16"></path><path d="M16 16h5v5"></path>
                     </svg>
                     <span data-button-label>重新校准</span>
                 </button>
-                <button type="button" id="summarizeBtn" class="op" disabled>
+                <button type="button" id="summarizeBtn" class="op" aria-describedby="statusMessage" disabled>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M4 6h16"></path><path d="M4 12h10"></path><path d="M4 18h13"></path>
                     </svg>
                     <span data-button-label>生成摘要</span>
                 </button>
-                <button type="button" id="generateNotesBtn" class="op" disabled>
+                <button type="button" id="generateNotesBtn" class="op" aria-describedby="statusMessage" disabled>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
                         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"></path>
@@ -151,7 +158,9 @@
             <button type="button" id="notesTab" class="view-tab" role="tab" aria-selected="false" aria-controls="resultContent" data-view="notes" disabled>笔记</button>
         </div>
 
-        <div id="statusMessage" class="status-message" role="status" aria-live="polite" hidden></div>
+        <div class="status-slot">
+            <div id="statusMessage" class="status-message" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+        </div>
 
         <div class="canvas">
             <div id="emptyState" class="empty" data-testid="empty-state">
@@ -172,13 +181,16 @@
                 </ol>
             </div>
 
-            <article id="resultContent" class="paper" role="tabpanel" aria-live="polite" hidden>
+            <!-- 用 div 而非 article：HTML-AAM 里 article 允许的 ARIA role 集合不含
+                 tabpanel，axe aria-allowed-role 会判违规；tabs 模式需要 tabpanel，
+                 故标签降级为无语义 div，role 由 ARIA 承担。样式全部挂在 .paper 上。 -->
+            <div id="resultContent" class="paper" role="tabpanel" aria-label="转录结果" hidden>
                 <header class="paper-meta">
                     <span id="activeViewLabel" class="paper-view">原文</span>
                     <span id="resultStats" class="paper-stats">0 字符</span>
                 </header>
-                <pre id="transcriptionResult" class="paper-text" tabindex="0"></pre>
-            </article>
+                <pre id="transcriptionResult" class="paper-text" tabindex="0" role="region" aria-label="转录结果全文"></pre>
+            </div>
         </div>
 
         <footer class="stage-foot">
@@ -190,7 +202,6 @@
     </main>
 </div>
 
-<script src="{{ url_for('static', filename='chrome.js') }}"></script>
 <script src="{{ url_for('static', filename='script.js') }}"></script>
 </body>
 </html>

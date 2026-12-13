@@ -1,4 +1,6 @@
 Flask>=3.1.3,<4
 Werkzeug>=3.1.3,<4
 requests>=2.31,<3
+# 传递依赖安全下限：urllib3 < 2.8 存在已披露漏洞，pip-audit 会判定失败。
+urllib3>=2.8,<3
 waitress>=3.0,<4

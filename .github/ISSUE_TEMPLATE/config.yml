@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（请勿公开披露）
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text/security/advisories/new"
+    about: 按 SECURITY.md 的流程提交私有 Advisory；公开 issue 中不要披露未修复的漏洞。
+  - name: 部署与配置问题
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text/blob/main/README.md#部署指南"
+    about: 安装 Python 3.9+、设置环境变量、Docker 构建与端口映射的完整步骤都在这里。
+  - name: OpenAI 兼容接口说明
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text/blob/main/README.md#openai-兼容接口"
+    about: /v1/models 与 /v1/audio/transcriptions 的 Bearer 鉴权、请求字段与错误格式。

@@ -1,0 +1,147 @@
+name: 缺陷报告
+description: 报告「声稿 · 音频转录台」(siliconflow-speech-to-text) 的功能异常
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > 开 issue 前请先确认三件事：
+        > 1. 这**不是安全漏洞**。漏洞请按 [SECURITY.md](https://github.com/Qianxia666/siliconflow-speech-to-text/blob/main/SECURITY.md) 走私有 Advisory，不要开公开 issue。
+        > 2. 服务已按 [README 部署指南](https://github.com/Qianxia666/siliconflow-speech-to-text/blob/main/README.md#部署指南) 启动，且 `http://127.0.0.1:5000/healthz` 能打开。
+        > 3. 贴出的日志与配置里**没有** `sk-` 开头的 API Key，也没有他人的隐私音频。
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已阅读 SECURITY.md 的安全模型（Web 页面与 `/api/*` 默认不做登录鉴权，`/v1/*` 由 `API_ACCESS_TOKEN` 保护），并确认这不是安全漏洞。
+          required: true
+        - label: 我已搜索现有 issue，没有重复报告。
+          required: true
+        - label: 我贴出的日志、截图和环境变量清单中不含 API Key 与隐私音频。
+          required: true
+
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: 部署方式
+      options:
+        - 本地运行（python app.py）
+        - Docker（docker run --env-file .env）
+        - Docker Compose
+        - 反向代理 / 内网部署
+        - 其他（在下方说明）
+    validations:
+      required: true
+
+  - type: input
+    id: revision
+    attributes:
+      label: 版本 / 提交
+      description: 填 `git rev-parse --short HEAD` 的输出；若是下载的 ZIP，填解压目录名或下载日期。
+      placeholder: 例如 3f9c1ab，或 speech-to-text-main（2025-08-29 下载）
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 操作系统 + Python 版本；涉及前端逻辑或 `frontend.test.mjs` 时再附 Node 版本。
+      placeholder: 例如 Ubuntu 24.04 / Python 3.12.3 / Node 22.23.5
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 受影响的部分
+      options:
+        - Web 界面（上传、原文/摘要/笔记切换、复制）
+        - POST /api/transcribe
+        - POST /api/recalibrate
+        - POST /api/summarize
+        - POST /api/generatenote
+        - POST /v1/audio/transcriptions
+        - GET /v1/models
+        - GET /healthz
+        - Docker 构建 / 启动
+        - 长文本分块、并发与自动重试
+        - 其他（在下方说明）
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 已配置的环境变量（只写变量名，不写值）
+      description: 请保留成 `变量=已设置` 形式，未设置的留空即可，不要粘贴真实密钥。
+      value: |
+        S2T_API_KEY=已设置
+        S2T_API_URL=
+        S2T_MODEL=
+        OPT_API_KEY=
+        OPT_API_URL=
+        OPT_MODEL=
+        CALIBRATION_MODEL=
+        SUMMARY_MODEL=
+        NOTES_MODEL=
+        API_ACCESS_TOKEN=
+        PORT=
+        MAX_UPLOAD_MB=
+        MAX_TEXT_CHARS=
+        RATE_LIMIT_PER_MINUTE=
+        API_TIMEOUT_SECONDS=
+        RETRY_ATTEMPTS=
+        CHUNK_TARGET_SIZE=
+        CHUNK_PROCESSING_THRESHOLD=
+        MAX_CONCURRENT_WORKERS=
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从启动服务写到你看到问题的那一步。涉及音频时说明格式、时长和大小（默认单文件上限由 MAX_UPLOAD_MB 控制，默认 100）。
+      placeholder: |
+        1. export S2T_API_KEY=...
+        2. python app.py
+        3. 浏览器打开 http://127.0.0.1:5000/
+        4. 上传 1 分钟 WAV（约 10 MB），点击「开始转录」
+        5. 页面显示 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      placeholder: 期望看到校准后的文本、摘要或笔记，还是期望返回某个状态码？
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 写明界面提示或 HTTP 状态码；如果返回 429，请说明是否改过 `RATE_LIMIT_PER_MINUTE`（默认 60 次/分钟，0 表示关闭）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与状态输出
+      description: 服务端终端报错、`curl -s http://127.0.0.1:5000/healthz` 输出、浏览器控制台报错。注意脱敏。
+      render: shell
+
+  - type: textarea
+    id: test_output
+    attributes:
+      label: 本地测试输出（可选）
+      description: 若问题涉及后端逻辑，请在仓库根目录运行 `.venv/bin/python -m unittest discover -s tests -v`，把失败用例贴上来。
+      render: shell

@@ -1,0 +1,121 @@
+# P3 siliconflow-speech-to-text · CI
+#
+# 为什么现在才补：这个仓库的 `.github/` 里一直只有 ISSUE_TEMPLATE，
+# **没有 workflows**——CONTRIBUTING.md 里写明的检测试（unittest / ruff / node / pip-audit）
+# 没有任何机器在执行。本文件把文档里的命令逐条变成门禁。
+#
+# 供应链约束（与 P2/P4 同口径，硬要求）：
+#   1. 所有 `uses:` 锁 40 位 commit SHA，禁止浮动 `@v4` / `@v5`。
+#      SHA 于 2026-12-11 取得，与 P1/P2/P4 仓库交叉核对一致。
+#   2. `permissions: contents: read`（最小权限）。
+#   3. 不在 `run:` 里插值 `${{ github.event.* }}` / `${{ github.head_ref }}`，避免脚本注入。
+#
+# 版本口径（为什么是这些数字）：
+#   - Python 固定 "3.11"：本机唯一装好的解释器是 3.11.2（P3/.venv/pyvenv.cfg = 3.11.2），
+#     86 个测试与全部 lint 都只在这个版本上验证过。`Dockerfile:1` 用的是 python:3.12-slim，
+#     3.12 在本机不可用，因此**不写未验证的矩阵**；Docker 与 CI 的解释器差异已记入本轮报告。
+#   - ruff 钉 `0.17.6`：requirements-dev.txt 是区间 `ruff>=0.6,<1`，不钉死会在上游发版后
+#     无故变红；0.17.6 是本机 `ruff check .` 实测 "All checks passed!" 的版本。
+#   - node 不写 `actions/setup-node`：本机离线取不到可信 SHA，不编造一个。ubuntu-latest
+#     运行器镜像自带 Node（本机实测 v22.23.5），步骤里先打印 `node --version` 留下证据。
+#
+# 【格式门禁已收口】`ruff format --check .` 此前必红：5 个文件未按 88 列折行，涉及
+#   app.py:1272、scripts/browser_walkthrough.py:42、tools/browser_walkthrough.py:337、
+#   tests/test_app.py:117、tests/test_rate_limit.py:75。
+#   这 5 个文件已按 `ruff format` 重排（format 只读 ruff.toml 的 line-length=88，与 select
+#   无关，故为纯空白变更、零语义改动）。0.17.6 的格式化单元共 20 个：9 个 .py + 11 份
+#   .md（ruff 把 Markdown 里的 python 代码块也当格式化单元；11 份 .md 逐个实测均为
+#   "1 file already formatted"），现实测 "20 files already formatted"、EXIT=0，因此
+#   lint job 正式加上该门禁——README:617-618 声明的命令与 CI 必须同源。
+#
+# 状态：本机无 git、无网络，GitHub Actions **未实跑**。已做的是同一批命令的本地等价执行
+#       （Ran 86 tests OK / ruff All checks passed / node 4 pass 0 fail / compileall-ok）。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  test:
+    name: unittest + 前端测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dev deps
+        run: pip install -r requirements-dev.txt
+      - name: Syntax gate
+        # CONTRIBUTING.md 的本地检查第一条：先过语法，再跑用例，失败定位更快。
+        run: python -m compileall -q app.py tests
+      - name: Frontend tests (node from runner image)
+        # tests/frontend.test.mjs 用 Node 内置 `node:test`，仓库无 package.json，故无需 npm install。
+        run: |
+          node --version
+          node --test tests/frontend.test.mjs
+      - name: unittest
+        # CONTRIBUTING.md 指定的命令；本机实测 Ran 86 tests / OK。
+        run: python -m unittest discover -s tests
+
+  lint:
+    name: ruff check + format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dev deps
+        run: pip install -r requirements-dev.txt
+      - name: Pin ruff to the locally verified version
+        run: pip install "ruff==0.17.6"
+      - name: ruff check
+        # 规则集来自仓库根的 ruff.toml（E4/E7/E9/F/I，line-length 88, target py39），
+        # 不要在这里追加 --select，否则 CI 与本地 `ruff check .` 就不同源了。
+        run: ruff check .
+      - name: ruff format --check
+        # 复用上一步 `pip install "ruff==0.17.6"` 装好的同一个 ruff，不另装版本：
+        # 两条命令不同源的话，「check 绿 / format 红」这类组合无法在本地复现。
+        # 格式只受 ruff.toml 的 line-length=88 约束，与 select 无关。
+        run: ruff format --check .
+
+  audit:
+    name: pip-audit (requirements.txt + requirements-dev.txt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Install pip-audit (pinned)
+        run: pip install "pip-audit==2.10.1"
+      - name: Audit both manifests
+        # 两份清单都过一遍：requirements-dev.txt 以 `-r requirements.txt` 引入运行时依赖，
+        # 但只审计一份会漏掉 dev 侧（ruff / pytest 等）的公告。
+        # `--strict` 让「有依赖解析不出来」也判失败，否则审计会静默跳过整棵子树。
+        run: |
+          pip-audit -r requirements.txt -r requirements-dev.txt --strict --progress-spinner off

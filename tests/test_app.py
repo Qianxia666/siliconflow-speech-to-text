@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from werkzeug.datastructures import FileStorage
+from werkzeug.exceptions import RequestEntityTooLarge
 
 import app as app_module
 
@@ -62,9 +63,27 @@ class IdCollector(HTMLParser):
 
 
 class AppRegressionTests(unittest.TestCase):
+    _MUTATED_CONFIG_KEYS = ("TESTING", "MAX_CONTENT_LENGTH", "RATE_LIMIT_PER_MINUTE")
+
     @classmethod
     def setUpClass(cls):
-        app_module.app.config.update(TESTING=True, MAX_CONTENT_LENGTH=100 * 1024 * 1024)
+        # 保存并恢复，避免这些全局配置泄漏给同一次 discover 里的其他用例类。
+        cls._saved_config = {
+            key: app_module.app.config.get(key) for key in cls._MUTATED_CONFIG_KEYS
+        }
+        app_module.app.config.update(
+            TESTING=True,
+            MAX_CONTENT_LENGTH=100 * 1024 * 1024,
+            RATE_LIMIT_PER_MINUTE=0,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        for key, value in cls._saved_config.items():
+            if value is None:
+                app_module.app.config.pop(key, None)
+            else:
+                app_module.app.config[key] = value
 
     def setUp(self):
         self.client = app_module.app.test_client()
@@ -95,11 +114,8 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(app_module._get_last_sentence("没有句号"), "没有句号")
 
         for invalid_size in (0, -1, 1.5, True):
-            with self.subTest(chunk_size=invalid_size):
-                with self.assertRaises(ValueError):
-                    app_module._split_text_intelligently(
-                        "文本", chunk_size=invalid_size
-                    )
+            with self.subTest(chunk_size=invalid_size), self.assertRaises(ValueError):
+                app_module._split_text_intelligently("文本", chunk_size=invalid_size)
 
     def test_split_preserves_whitespace_and_prefers_word_boundaries(self):
         source = "alpha beta gamma delta"
@@ -239,7 +255,7 @@ class AppRegressionTests(unittest.TestCase):
         self.assertIn("https://github.com/Qianxia666/siliconflow-speech-to-text", body)
         self.assertNotIn("xy2yp", body)
         self.assertIn(f'data-max-text-chars="{app_module.MAX_TEXT_CHARS}"', body)
-        self.assertIn("<title>音频转录校准工具</title>", body)
+        self.assertIn("<title>声稿 · 音频转录台</title>", body)
 
     def test_api_method_and_path_errors_are_json(self):
         not_found = self.client.get("/api/does-not-exist")
@@ -250,6 +266,24 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(
             method_error.get_json()["error"]["type"], "invalid_request_error"
         )
+
+    def test_json_endpoints_reject_oversized_body_before_parsing(self):
+        body_limit = 10 * app_module.JSON_BODY_BYTES_PER_CHAR
+        body_limit += app_module.JSON_BODY_SLACK_BYTES
+        oversized = "x" * (body_limit + 1)
+        cases = (
+            ("/api/recalibrate", "raw_transcription"),
+            ("/api/summarize", "text_to_summarize"),
+            ("/api/generatenote", "text_to_process"),
+        )
+        with patch.object(app_module, "MAX_TEXT_CHARS", 10):
+            for path, field in cases:
+                with self.subTest(path=path):
+                    response = self.client.post(path, json={field: oversized})
+                    self.assertEqual(response.status_code, 413)
+                    payload = response.get_json()["error"]
+                    self.assertEqual(payload["type"], "invalid_request_error")
+                    self.assertEqual(payload["code"], "request_too_large")
 
     def test_browser_responses_include_security_headers(self):
         response = self.client.get("/")
@@ -320,9 +354,19 @@ class AppRegressionTests(unittest.TestCase):
 
     def test_only_qianxia666_github_repository_is_referenced(self):
         root = Path(__file__).resolve().parents[1]
+        ignored_dirs = {
+            ".git",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".ruff_cache",
+            "node_modules",
+            "build",
+            "dist",
+        }
         github_urls = set()
         for path in root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in {
+            if not path.is_file() or path.suffix.lower() not in {
                 ".py",
                 ".js",
                 ".css",
@@ -331,10 +375,11 @@ class AppRegressionTests(unittest.TestCase):
                 ".txt",
                 ".svg",
             }:
-                content = path.read_text(encoding="utf-8")
-                github_urls.update(
-                    re.findall(r'https://github\.com/[^\s)\]"\']+', content)
-                )
+                continue
+            if ignored_dirs & set(path.relative_to(root).parts[:-1]):
+                continue
+            content = path.read_text(encoding="utf-8")
+            github_urls.update(re.findall(r'https://github\.com/[^\s)\]"\']+', content))
         self.assertEqual(github_urls, {app_module.REPOSITORY_URL})
 
     def test_healthcheck_recognizes_dedicated_models_and_exposes_upload_limit(self):
@@ -666,9 +711,9 @@ class AppRegressionTests(unittest.TestCase):
                 return_value=FakeResponse(503, {"error": "busy"}),
             ) as post,
             patch.object(app_module.time, "sleep") as sleep,
+            self.assertRaises(app_module.ServiceError),
         ):
-            with self.assertRaises(app_module.ServiceError):
-                app_module._transcribe_audio_file(audio_file)
+            app_module._transcribe_audio_file(audio_file)
         post.assert_called_once()
         sleep.assert_not_called()
 
@@ -721,6 +766,78 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content_type.split(";")[0], "text/plain")
         self.assertEqual(response.get_data(as_text=True), "校准转录")
+
+    def test_openai_audio_endpoint_verbose_json_reports_upstream_timing(self):
+        metadata = {
+            "task": "transcribe",
+            "language": "zh",
+            "duration": 3.5,
+            "segments": [{"id": 0, "start": 0.0, "end": 3.5, "text": "校准转录"}],
+        }
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(
+                app_module,
+                "_transcribe_audio_verbose",
+                return_value=("原始转录", metadata),
+            ),
+            patch.object(
+                app_module,
+                "_perform_text_optimization",
+                return_value=("校准转录", "校准成功", True),
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_CALIBRATE,
+                    "response_format": "verbose_json",
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 200)
+        decoded = json.loads(response.get_data(as_text=True))
+        self.assertEqual(decoded["text"], "校准转录")
+        self.assertEqual(decoded["task"], "transcribe")
+        self.assertEqual(decoded["language"], "zh")
+        self.assertEqual(decoded["duration"], 3.5)
+        self.assertEqual(
+            decoded["segments"],
+            [{"id": 0, "start": 0.0, "end": 3.5, "text": "校准转录"}],
+        )
+
+    def test_openai_audio_endpoint_verbose_json_omits_missing_timing(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(
+                app_module,
+                "_transcribe_audio_verbose",
+                return_value=("原始转录", {}),
+            ),
+            patch.object(
+                app_module,
+                "_perform_text_optimization",
+                return_value=("校准转录", "校准成功", True),
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_CALIBRATE,
+                    "response_format": "verbose_json",
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 200)
+        decoded = json.loads(response.get_data(as_text=True))
+        self.assertEqual(decoded["task"], "transcribe")
+        self.assertEqual(decoded["language"], "unknown")
+        self.assertEqual(decoded["segments"], [])
+        self.assertNotIn("duration", decoded)
 
     def test_openai_audio_endpoint_rejects_unknown_response_format(self):
         with patch.object(app_module, "API_ACCESS_TOKEN", "access"):
@@ -934,6 +1051,93 @@ class AppRegressionTests(unittest.TestCase):
                     )
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json()["calibration_message"], expected)
+
+    def test_url_for_log_hides_credentials_query_and_fragment(self):
+        cases = {
+            "https://api.example.com/v1/chat?key=sk-secret#frag": (
+                "https://api.example.com/v1/chat"
+            ),
+            "https://user:pass@api.example.com:8443/x": "https://api.example.com:8443/x",
+            "http://127.0.0.1:8080": "http://127.0.0.1:8080",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(app_module._url_for_log(value), expected)
+        for invalid in ("", "   ", None, 42, "not-a-url", "http://"):
+            with self.subTest(invalid=repr(invalid)):
+                self.assertEqual(app_module._url_for_log(invalid), "<invalid-url>")
+
+    def test_blank_reduction_output_fails_fast_instead_of_burning_levels(self):
+        with patch.object(
+            app_module,
+            "_request_text_transformation",
+            return_value={"status": "success", "content": "   "},
+        ) as transform:
+            result = app_module._reduce_text_fragments(
+                ["A", "B"], "prompt", "model", 0.2, "测试归并"
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertIn("没有可归并的内容", result["message"])
+        self.assertEqual(transform.call_count, 2)
+
+    def test_page_413_keeps_html_error_response(self):
+        with app_module.app.test_request_context("/"):
+            result = app_module.request_entity_too_large(RequestEntityTooLarge())
+        self.assertIsInstance(result, RequestEntityTooLarge)
+
+    def test_unexpected_api_exception_is_logged(self):
+        with (
+            patch.object(
+                app_module, "_transcribe_audio_file", side_effect=RuntimeError("boom")
+            ),
+            patch.object(app_module.app, "logger") as logger,
+            patch.dict(
+                app_module.app.config,
+                {"PROPAGATE_EXCEPTIONS": False, "TESTING": False},
+            ),
+        ):
+            response = self.client.post(
+                "/api/transcribe",
+                data={"audio_file": (io.BytesIO(b"audio"), "sample.wav")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 500)
+        logger.exception.assert_called_once()
+
+    def test_json_body_limit_respects_stricter_global_cap(self):
+        with (
+            patch.object(app_module, "MAX_TEXT_CHARS", 10_000_000),
+            patch.dict(app_module.app.config, {"MAX_CONTENT_LENGTH": 1024}),
+        ):
+            response = self.client.post(
+                "/api/recalibrate", json={"raw_transcription": "x" * 2000}
+            )
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.get_json()["error"]["code"], "request_too_large")
+
+
+class FrontendContractTests(unittest.TestCase):
+    """前端只有一处状态同步来源，且字符统计不复制整份文本。"""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[1]
+        self.script = (self.root / "static" / "script.js").read_text(encoding="utf-8")
+        self.page = app_module.app.test_client().get("/").get_data(as_text=True)
+
+    def test_footer_stats_are_rendered_by_the_main_script_only(self):
+        self.assertNotIn("chrome.js", self.page)
+        self.assertFalse((self.root / "static" / "chrome.js").exists())
+        self.assertIn("getElementById('footView')", self.script)
+        self.assertIn("getElementById('footChars')", self.script)
+        self.assertNotIn("MutationObserver", self.script)
+
+    def test_character_counting_avoids_materialising_the_text(self):
+        self.assertNotIn("Array.from(text)", self.script)
+        self.assertIn("charCodeAt", self.script)
+        self.assertIn("function countCharacters(text)", self.script)
+
+    def test_page_tells_users_javascript_is_required(self):
+        self.assertIn("<noscript>", self.page)
 
 
 if __name__ == "__main__":

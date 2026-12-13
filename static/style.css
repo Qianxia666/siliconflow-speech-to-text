@@ -5,6 +5,7 @@
    ========================================================================== */
 
 :root {
+    color-scheme: dark;
     --bg: #101215;
     --bar: #15181b;
     --rail: #171a1e;
@@ -15,17 +16,43 @@
     --line-2: #343b44;
     --ink: #e9e6df;
     --ink-2: #c3c0b8;
-    --muted: #8d939b;
-    --dim: #656c75;
+    --muted: #9ca2aa;
+    --dim: #888f98;
     --acid: #d8f24d;
     --acid-dim: #a8bd3a;
+    --acid-hover: #e6ff5c;
     --hot: #ff6a45;
     --ok: #7ed9a4;
+
+    /* 语义别名：正文色 / 需要肉眼可辨的描边与指示色
+       --line-strong 在 --rail 3.69:1、--field 3.80:1、--bg 3.96:1，
+       满足 WCAG 1.4.11「非文本对比度 ≥ 3:1」。 */
+    --text: var(--ink);
+    --line-strong: #6b7480;
+
+    /* 分区底色：原先散落在各规则里的硬编码，统一在此 */
+    --field: #14171a;        /* 投放区 / 状态条 */
+    --field-hover: #191d20;  /* 投放区 hover 与已选文件 */
+    --paper: #0e1114;        /* 结果纸面 */
+    --paper-ink: #d8d4cb;    /* 长文阅读色（比 --ink 低半档，避免刺眼） */
+    --wave: #3d454f;         /* 空态波形柱（aria-hidden 装饰） */
+    --scroll: #2b3138;       /* 滚动条滑块 */
+    --scroll-hover: #3a424b;
 
     --sans: "Inter", "Segoe UI", "Noto Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
     --mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, "SFMono-Regular", "Noto Sans Mono CJK SC", monospace;
 
     --r: 3px;
+
+    /* 状态条几何令牌（P3-①②）：9px 呼吸区 / 2px 左描边在「消息盒 padding + 槽高公式
+       + clip-path 裁切量 + ::after 补边层」四处复用。收敛成令牌后只改这里一处，
+       槽高、裁切边、补边层自动跟随，不再需要手工同步三个散落的魔法数字。 */
+    --status-gap: 9px;
+    --status-rule: 2px;
+
+    /* 最小触控热区（WCAG 2.5.5 Target Size ≥ 44×44 CSS px）。
+       只用于「透明扩边」的命中区域，不参与任何布局计算。 */
+    --tap-min: 44px;
 }
 
 * { box-sizing: border-box; }
@@ -57,7 +84,40 @@ body.deck {
     border: 0;
 }
 
-::selection { background: var(--acid); color: #101215; }
+/* 跳转到主区（键盘用户第一个 Tab 位）：默认移出视口，聚焦时滑入 */
+.skip-link {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 100;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 16px;
+    background: var(--acid);
+    color: var(--bg);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: .02em;
+    text-decoration: none;
+    border-radius: 0 0 var(--r) 0;
+    transform: translateY(-120%);
+    transition: transform .15s, top .15s, left .15s;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+    transform: translateY(0);
+    /* U-9b：环外沿 = top/left 4px − offset 2px − 环宽 2px = 0，四段全部落在视口内。
+       改前 top/left 为 0，环落在 y/x ∈ [−4,−1] 被视口裁掉，只剩 ┘ 形的 right + bottom。
+       偏移量只加在聚焦态：未聚焦态几何与原本一致（反正 translateY(−120%) 已移出视口）。 */
+    top: 4px;
+    left: 4px;
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+}
+
+::selection { background: var(--acid); color: var(--bg); }
 
 /* ---------------------------------------------------------------- 顶栏 */
 
@@ -84,7 +144,7 @@ body.deck {
     width: 26px;
     height: 26px;
     background: var(--acid);
-    color: #101215;
+    color: var(--bg);
     font-size: 15px;
     font-weight: 700;
     border-radius: 2px;
@@ -134,7 +194,7 @@ body.deck {
 
 .readout-item i {
     font-style: normal;
-    color: #4d545d;
+    color: var(--dim);
 }
 
 .deck-actions {
@@ -162,6 +222,10 @@ body.deck {
 }
 
 .deck-link {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
     color: var(--ink-2);
     text-decoration: none;
     padding-bottom: 2px;
@@ -229,9 +293,10 @@ body.deck {
     align-items: center;
     gap: 14px;
     padding: 20px 16px;
-    border: 1px dashed var(--line-2);
+    /* 虚线边界是「可点击」的主视觉线索，用 --line-strong 保证 3.8:1 */
+    border: 1px dashed var(--line-strong);
     border-radius: var(--r);
-    background: #14171a;
+    background: var(--field);
     cursor: pointer;
     transition: border-color .16s, background-color .16s;
 }
@@ -239,13 +304,13 @@ body.deck {
 .dropzone:hover,
 .dropzone.is-dragging {
     border-color: var(--acid-dim);
-    background: #191d20;
+    background: var(--field-hover);
 }
 
 .dropzone.has-file {
     border-style: solid;
     border-color: var(--line-2);
-    background: #191d20;
+    background: var(--field-hover);
 }
 
 .dropzone.is-disabled {
@@ -354,7 +419,7 @@ body.deck {
     margin-top: 4px;
     padding: 0 16px;
     background: var(--acid);
-    color: #101215;
+    color: var(--bg);
     border: 0;
     border-radius: 2px;
     font-family: var(--sans);
@@ -367,11 +432,12 @@ body.deck {
 
 .run-btn svg { width: 17px; height: 17px; }
 
-.run-btn:hover:not(:disabled) { background: #e6ff5c; }
+.run-btn:hover:not(:disabled) { background: var(--acid-hover); }
 
 .run-btn:disabled {
-    background: #23282e;
-    color: #5c636c;
+    background: var(--panel-2);
+    /* --muted on --panel-2 = 5.85:1，禁用态仍然可读 */
+    color: var(--muted);
     cursor: not-allowed;
 }
 
@@ -409,7 +475,8 @@ body.deck {
 .cap-dot {
     width: 4px; height: 4px;
     border-radius: 50%;
-    background: #3d444d;
+    /* 4px 指示点承担「已启用/未启用」的区分，按非文本 3:1 处理 */
+    background: var(--line-strong);
 }
 
 .cap-dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(126, 217, 164, .1); }
@@ -427,7 +494,7 @@ body.deck {
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: .05em;
-    color: #4a515a;
+    color: var(--dim);
 }
 
 /* ---------------------------------------------------------------- 编辑区 */
@@ -462,6 +529,9 @@ body.deck {
 }
 
 .stage-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     font-family: var(--mono);
     font-size: 10.5px;
     letter-spacing: .09em;
@@ -477,9 +547,24 @@ body.deck {
 .stage-status[data-state="busy"] { color: var(--acid); border-color: var(--acid-dim); }
 .stage-status[data-state="done"] { color: var(--ok); border-color: rgba(126, 217, 164, .38); }
 
+/* 加载态：状态胶囊里的呼吸点，CSS-only，跟随 body[data-stage="busy"] */
+.stage-status[data-state="busy"]::before {
+    content: "";
+    width: 5px; height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: status-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes status-pulse {
+    0%, 100% { opacity: .25; }
+    50% { opacity: 1; }
+}
+
 .stage-ops { display: flex; align-items: center; gap: 4px; }
 
 .op {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -504,7 +589,8 @@ body.deck {
     color: var(--ink);
 }
 
-.op:disabled { color: #565d66; cursor: not-allowed; }
+/* 禁用态用 --dim（5.74:1 on --bg），与可用态 --ink-2（10.32:1）拉开明度差 */
+.op:disabled { color: var(--dim); cursor: not-allowed; }
 
 .op:disabled svg { opacity: .45; }
 
@@ -533,10 +619,14 @@ body.deck {
 
 .view-tab {
     position: relative;
+    display: inline-flex;
+    align-items: center;
     padding: 11px 16px 10px;
     background: transparent;
     border: 0;
-    color: var(--dim);
+    /* 未选中 7.29:1（--muted）→ 选中 14.01:1（--ink）→ 禁用 5.74:1（--dim），
+       三级明度都能读，且层级仍然清楚 */
+    color: var(--muted);
     font-family: var(--sans);
     font-size: 13px;
     letter-spacing: .05em;
@@ -559,20 +649,96 @@ body.deck {
 
 .view-tab.is-active::after { background: var(--acid); }
 
-.view-tab:disabled { color: #4b525b; cursor: not-allowed; }
+.view-tab:disabled { color: var(--dim); cursor: not-allowed; }
 
 /* 状态条 */
 .status-message {
     flex: 0 0 auto;
     margin: 0;
-    padding: 9px 24px;
+    padding: var(--status-gap) 24px;
     font-size: 12.5px;
+    line-height: 1.6;
     letter-spacing: .02em;
     color: var(--ink-2);
-    background: #14171a;
+    background: var(--field);
     border-bottom: 1px solid var(--line);
-    border-left: 2px solid var(--line-2);
+    /* P3-② 描边正本清源：本元素的 border-left 继续负责 row 0..49（clip-path 以上那一段），
+       被 clip-path 裁掉的底部 9px 由 .status-slot::after 补同一根 2px 描边（见下方规则），
+       两段共用同一颜色令牌与同一 x 区间（x=0..1），拼出连续描边；不再把描边搬到槽位上，
+       因为槽位 border-left 会让左下角 row 58 的 x0/x1 由「斜接混色」变成纯描边色，
+       与未裁切基准（对照基准 variant a）不一致。 */
+    border-left: var(--status-rule) solid var(--line-2);
+    /* 文本超过两行时按两行截断（省略号），完整文本仍留在 DOM 与活区里 */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    /* P3-① 修复槽底半行残字。
+       实测（Chromium 160 / playwright chromium-1259）：line-clamp 只把盒高压到 2 行
+       （59px），第 3 行起的行盒仍参与布局并向下绘制；而 overflow:hidden 的裁切边界是
+       padding box（y=58），于是第 3 行（行盒 y=51..71）露进底部 9px 内边距，形成半行字。
+       裁切手段：clip-path 的参照系是 border box，inset(0 0 var(--status-gap) 0) 把绘制边收到 y=50
+       （= 第 2 行盒底线 31..51 之内），第 3 行起的行盒连同自己的底色/下边框
+       一起不再绘制；overflow:clip 保留为兜底（padding box 边界更松，取交集后由 clip-path 生效）。
+       注意：clip-path 会把本元素的 background、1px 下边框、左侧 2px 描边一并裁掉，
+       缺失的「9px 呼吸区 + 1px 下边框 + 底部 9px 左描边」由 .status-slot::after
+       在**同一像素位置**补画（左描边正是 P3-② 补的那 2px）；
+       故 59px 槽高、下边框位置、单行文案贴底都不变。9px 由 --status-gap 统一供给
+       （padding-bottom、clip-path inset、::after height 三处同源），改令牌即三处同步。 */
+    overflow: clip;
+    clip-path: inset(0 0 var(--status-gap) 0);
 }
+
+/* D6：状态条槽位。无消息时 .status-message 仍由 hidden（全局 :946 display:none!important）
+   整体移除，语义与无障碍树都不变；由槽位顶住「固定两行」高度，
+   消息出现/消失、单行/两行/超长都不再推动 .canvas 与页脚。
+   高度口径：2 行 × 行高(1.6 × 12.5px = 20px) + 上下 padding 18px + 下边框 1px = 59px。
+   注意 59 只是**高度**；宽度随容器伸缩（实测 320 容器下 clientW/scrollW=320/320），
+   不是固定值，勿按「59×59 方框」理解。
+   取 2 行而不是 1 行，依据 375/768/1440 三档实测（本轮实测记录）：
+   全部 19 条真实文案中 18 条单行，最长一条（script.js:346 超限提示，35 字）
+   在 375px 才折成 2 行；故 59px 是"真实文案上界"，更强的兜底交给上面的两行截断。
+   align-items:flex-end 让单行文案贴着 .canvas 上沿，多出来的 20px 留在上方
+   （与 --canvas 同色），不出现上下双色条。 */
+.status-slot {
+    --status-lines: 2;
+    --status-h: calc(var(--status-lines) * 1.6 * 12.5px + 18px + 1px);
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    height: var(--status-h);
+    min-height: var(--status-h);
+    overflow: hidden;
+    /* ::after 补画层的定位基准（槽位无 padding/border，padding box = border box） */
+    position: relative;
+}
+
+/* P3-① 的配套层：.status-message 用 clip-path 收掉底部 9px 后，这 9px 里的
+   --field 底色与 1px --line 下边框由槽位在原位置补画（bottom:0 与消息 border box 底边重合），
+   于是「槽高 59 / 下边框压在 .canvas 上方 / 单行文案贴底」三条几何事实都不需要改动。
+   P3-②：同一层再补 2px 左描边（border-left），把消息盒被 clip-path 裁掉的 row 49..57
+   描边接上——x 区间、颜色令牌、2px 宽度与消息盒 border-left 完全一致，故拼接处无断缝、
+   无色差（实测 row 49/50 均为纯 (255,106,69)）；左下角 row 58 仍由「2px 描边 + 1px 下边框」
+   斜接抗锯齿，与未裁切基准逐像素一致。
+   只在真有消息时生成：无消息时 message 带 hidden（display:none），:has 不命中，
+   空槽位保持完全透明，不会凭空多出一条 9px 色带、一根横线和一条描边。 */
+.status-slot:has(> .status-message:not([hidden]))::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: var(--status-gap);
+    background: var(--field);
+    border-left: var(--status-rule) solid var(--line-2);
+    border-bottom: 1px solid var(--line);
+    pointer-events: none;
+}
+
+/* P3-② 三态描边色跟随消息盒（:has 新选择器实测命中） */
+.status-slot:has(> .status-message.success:not([hidden]))::after { border-left-color: var(--ok); }
+.status-slot:has(> .status-message.error:not([hidden]))::after { border-left-color: var(--hot); }
+.status-slot:has(> .status-message.info:not([hidden]))::after { border-left-color: var(--acid-dim); }
 
 .status-message.success { border-left-color: var(--ok); color: var(--ok); }
 .status-message.error { border-left-color: var(--hot); color: var(--hot); }
@@ -620,7 +786,7 @@ body.deck {
 .take-bars i {
     display: block;
     width: 3px;
-    height: var(--h);
+    /* 逐根高度在文件末尾统一定义（CSP 禁止行内 style），此处不再给 var(--h) 兜底 */
     background: var(--line-2);
     border-radius: 1px;
 }
@@ -633,7 +799,7 @@ body.deck {
     font-family: var(--mono);
     font-size: 11px;
     letter-spacing: .22em;
-    color: #4f565f;
+    color: var(--dim);
 }
 
 .empty h3 {
@@ -688,7 +854,7 @@ body.deck {
     max-width: 860px;
     margin: 0 auto;
     padding: 34px 44px 64px;
-    background: #0e1114;
+    background: var(--paper);
     border-left: 1px solid var(--line);
     border-right: 1px solid var(--line);
     min-height: 100%;
@@ -715,15 +881,16 @@ body.deck {
     font-size: 15.5px;
     line-height: 1.95;
     letter-spacing: .012em;
-    color: #d8d4cb;
+    color: var(--paper-ink);
     white-space: pre-wrap;
     word-break: break-word;
     tab-size: 2;
 }
 
+/* 可键盘滚动的正文区：2px 环 + 4px 间距，满足 2.4.11 焦点外观 */
 .paper-text:focus-visible {
-    outline: 1px solid var(--acid-dim);
-    outline-offset: 8px;
+    outline: 2px solid var(--acid-dim);
+    outline-offset: 4px;
 }
 
 /* 底部状态栏 */
@@ -743,7 +910,7 @@ body.deck {
 
 .foot-cell { display: inline-flex; align-items: baseline; gap: 7px; padding-right: 18px; }
 
-.foot-cell i { font-style: normal; color: #4c545d; }
+.foot-cell i { font-style: normal; color: var(--dim); }
 
 .foot-cell b { font-weight: 400; color: var(--ink-2); }
 
@@ -755,14 +922,14 @@ body.deck {
 
 .canvas::-webkit-scrollbar-thumb,
 .rail::-webkit-scrollbar-thumb {
-    background: #2b3138;
+    background: var(--scroll);
     border: 2px solid transparent;
     background-clip: padding-box;
     border-radius: 6px;
 }
 
 .canvas::-webkit-scrollbar-thumb:hover,
-.rail::-webkit-scrollbar-thumb:hover { background: #3a424b; background-clip: padding-box; }
+.rail::-webkit-scrollbar-thumb:hover { background: var(--scroll-hover); background-clip: padding-box; }
 
 .canvas::-webkit-scrollbar-track,
 .rail::-webkit-scrollbar-track { background: transparent; }
@@ -789,12 +956,12 @@ body.deck {
 
 /* 波形提亮：空态的唯一视觉焦点 */
 .take-bars { height: 76px; gap: 4px; }
-.take-bars i { width: 4px; background: #3d454f; }
+.take-bars i { width: 4px; background: var(--wave); }
 .take-bars i:nth-child(4),
 .take-bars i:nth-child(5),
 .take-bars i:nth-child(7) { background: var(--acid); opacity: .85; }
 
-.empty-time { font-size: 11.5px; color: #5b636d; }
+.empty-time { font-size: 11.5px; color: var(--dim); }
 
 /* 字号与层级上调一档 */
 .rail-top h1 { font-size: 28px; }
@@ -811,7 +978,6 @@ body.deck {
 .empty-flow li { font-size: 12.5px; padding: 14px 24px; }
 .paper-text { font-size: 16px; }
 .stage-foot { flex-basis: 32px; font-size: 10.5px; }
-.run-btn:disabled { color: #6d747d; }
 
 /* 波形柱高度写进样式表（CSP 不允许行内 style） */
 .take-bars i:nth-child(1) { height: 14px; }
@@ -928,18 +1094,20 @@ body.deck {
 
     .stage-status { font-size: 10px; padding: 2px 7px; }
 
-    /* 操作组：横向滚动，按钮不换行 */
+    /* 操作组：一行放不下就换行。
+       原实现用「负边距出血 + overflow-x:auto + 隐藏滚动条」，在 375 档把「复制」
+       裁掉 8.5px（容器 scrollWidth 400 / clientWidth 375，隐藏 25px），且滚动容器
+       会被浏览器当作可聚焦区域。改为正常换行后无内部滚动、无隐藏裁切。
+       行间距 12px 是触控热区的下限：每个 .op 用透明扩边把命中高度撑到 44px，
+       34px 的按钮上下各溢出 6px，两行相邻共需 12px；仍用 8px 时下排按钮会
+       抢走上排的 4px 命中区（实测「重新校准」只剩 42px），故按 6+6 精确对齐。 */
     .stage-ops {
-        gap: 2px;
-        overflow-x: auto;
-        overflow-y: hidden;
-        margin: 0 -16px;
-        padding: 0 16px 2px;
-        scrollbar-width: none;
-        -webkit-overflow-scrolling: touch;
+        flex-wrap: wrap;
+        gap: 12px 4px;
+        margin: 0;
+        padding: 0;
+        overflow: visible;
     }
-
-    .stage-ops::-webkit-scrollbar { display: none; }
 
     .op {
         flex: 0 0 auto;
@@ -953,16 +1121,18 @@ body.deck {
 
     .op:disabled { background: transparent; border-color: var(--line); }
 
-    .stage-divider { flex: 0 0 auto; margin: 0 4px; }
+    /* 换行后排到行尾的分隔线会成为「悬空竖线」，移动端隐藏（aria-hidden 装饰元素） */
+    .stage-divider { display: none; }
 
-    /* 页签 */
+    /* 页签：375 档实测内容右缘 181.94px、容器 375px（scrollWidth 375 == clientWidth
+       375，余量 193px），本就不需要横向滚动。原 overflow-x:auto + 隐藏滚动条会让
+       Chromium 把这层包装容器当成可聚焦的 scroll container；空态下三个 tab 全 disabled，
+       于是多出一个「无操作项 + 看不见焦点环」的噪声 tab stop（走查 step 4/9）。
+       改为 overflow:visible 后容器不再进入 tab 序。 */
     .stage-tabs {
         padding: 0 16px;
-        overflow-x: auto;
-        scrollbar-width: none;
+        overflow: visible;
     }
-
-    .stage-tabs::-webkit-scrollbar { display: none; }
 
     .view-tab {
         flex: 0 0 auto;
@@ -1027,9 +1197,14 @@ body.deck {
         word-break: break-word;
     }
 
-    /* 底栏：不再定高 */
+    /* 底栏：不再定高。
+       基础规则 .stage-foot 是 flex: 0 0 30px（见 :897），flex-basis 在纵向
+       flex 容器里就是高度，仅写 height: auto 盖不住它；≤300 时四段文字换行成
+       两行（实测 200 档 scrollH 42 / clientH 31，最后一段被挤出底边 11px），
+       故这里必须把 flex-basis 一并放开。 */
     .stage-foot {
         position: static;
+        flex: 0 0 auto;
         min-height: 30px;
         height: auto;
         padding: 6px 14px;
@@ -1041,8 +1216,78 @@ body.deck {
     .stage-foot .foot-cell { padding-right: 12px; }
 }
 
+/* ==========================================================================
+   极窄档（≤ 240 CSS px）：顶栏「先缩、缩不下就换行」，不隐藏任何元素
+   实测 160 CSS px（= 320px 宽度 @200% 缩放）下：
+     .stage-title 需要 157.17px（h2 87.56 + gap 10 + 状态胶囊 59.61），
+     .stage-tabs  需要 182px（3 × 55.31 + 左右内边距 16），
+   而两处可用宽度都只有 128px，原来的 nowrap 硬顶把文档撑到 182px
+   （offenders = #workspaceStatus / #notesTab 两个）。
+   本档只做两件事，不用 display:none / visibility:hidden 藏任何东西：
+     ① .stage-title 允许换行：状态胶囊落到标题第二行（row-gap 6px），不再横向顶出；
+     ② 页签缩内边距 16→8、字号 13→12：三个两字页签 3 × 41.2 = 123.6 < 128，仍是一行；
+        并保留 .stage-tabs 的 flex-wrap 作为更窄宽度下的兜底（换行而不是溢出）。
+   .view-tab::after 的下划线内缩量跟着 padding 走（16→8），保持「下划线与文字等宽」的视觉关系。
+   阈值取 240：在「三连排刚好放得下」的临界 198px 之上、任何真实设备（最窄 320 CSS px）之下，
+   所以 320 / 375 / 768 / 1440 四档零变化。
+   ========================================================================== */
+@media (max-width: 240px) {
+    .stage-title {
+        flex-wrap: wrap;
+        row-gap: 6px;
+    }
 
-/* 转录完成：主按钮让位给正文 */
+    .stage-tabs { flex-wrap: wrap; }
+
+    .view-tab {
+        flex: 0 0 auto;
+        padding: 11px 8px 10px;
+        font-size: 12px;
+    }
+
+    .view-tab::after { left: 8px; right: 8px; }
+
+    /* 顶栏：159–240 下 .deck-actions 的 max-content(133px) 把 .deck-id 挤成 0，
+       实测 .deck-name clientW=0、.deck-id 3/39、.deck-actions 129/133；
+       这里让顶栏换行（标识一行、动作一行），名称给 44px 下限并用省略号收尾。 */
+    .deck-bar {
+        flex-wrap: wrap;
+        height: auto;
+        min-height: 48px;
+        padding: 6px 10px;
+        row-gap: 4px;
+        column-gap: 8px;
+        align-content: center;
+    }
+
+    .deck-id {
+        flex: 1 1 auto;
+        min-width: 0;
+        gap: 8px;
+    }
+
+    .deck-name {
+        flex: 1 1 auto;
+        min-width: 44px;
+    }
+
+    .deck-name strong {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .deck-actions {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        justify-content: flex-start;
+        gap: 8px 12px;
+    }
+}
+
+
+/* 转录完成：主按钮让位给正文（描边用 --line-strong，3.69:1 仍可辨） */
 body[data-stage="done"] .run-btn:not(:disabled) {
     background: transparent;
     color: var(--text);
@@ -1050,8 +1295,8 @@ body[data-stage="done"] .run-btn:not(:disabled) {
 }
 
 body[data-stage="done"] .run-btn:not(:disabled):hover {
-    background: #1a1f24;
-    border-color: #3a424a;
+    background: var(--panel);
+    border-color: var(--line-strong);
 }
 
 body[data-stage="done"] .run-btn svg {
@@ -1061,4 +1306,104 @@ body[data-stage="done"] .run-btn svg {
 body[data-stage="done"] #copyBtn:not(:disabled) {
     color: var(--text);
     border-color: var(--line-strong);
+}
+
+/* ==========================================================================
+   加载态（三态补齐）
+   body[data-stage] 由 script.js 的 updateWorkspaceStatus() 写入，这里纯做视觉
+   表达，不新增 DOM：顶部扫光条 + 状态胶囊呼吸点 + 按钮文案「转录中」。
+   ========================================================================== */
+
+body[data-stage="busy"] .stage-head { position: relative; }
+
+body[data-stage="busy"] .stage-head::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; bottom: -1px;
+    height: 2px;
+    background-image: linear-gradient(90deg, transparent, var(--acid), transparent);
+    background-repeat: no-repeat;
+    background-size: 45% 100%;
+    animation: stage-sweep 1.15s linear infinite;
+}
+
+@keyframes stage-sweep {
+    from { background-position: -45% 0; }
+    to   { background-position: 145% 0; }
+}
+
+/* ==========================================================================
+   触控热区（WCAG 2.5.5 Target Size）
+   这三个控件的视觉盒尺寸本身就是排版基准，一律不动：
+     .deck-link 高 24px / .op 桌面 32px、≤760 档 34px / .view-tab 高 39–41px
+   做法：绝对定位的透明伪元素把「命中区域」纵向撑到 --tap-min（44px），
+   伪元素脱流、无背景、无边框，因此不改视觉高度、不改行距、不改换行，
+   也不产生额外的 scrollWidth。
+   宽度方向实测均已达标本就无需扩：.deck-link 44–45.9、.op 69.5–98、
+   .view-tab 55.3–63.4，故只在纵向扩边。
+   ========================================================================== */
+
+.deck-link::after,
+.op::after,
+.view-tab::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: var(--tap-min);
+    transform: translateY(-50%);
+    background: transparent;
+    /* 必须保持可命中：设成 none 会让伪元素对命中测试透明，扩边就失效 */
+    pointer-events: auto;
+}
+
+/* .deck-link 实测宽 44.00px，是「刚好达标」，字体度量一变就可能跌到 44 以下，
+   故左右各放 4px 余量：右 361+4=365 < 375（不产生横向溢出）；
+   左 317-4=313 仍落在 .deck-live 文字右缘（305）之后，不会抢它的点击。 */
+.deck-link::after {
+    left: -4px;
+    right: -4px;
+}
+
+/* ---- 键盘可访问性 ---- */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--acid-dim);
+    outline-offset: 2px;
+}
+
+/* 容器型元素兜底：.stage-tabs 是 tablist 包装层，正常情况下不应获得焦点
+   （已移除 375 档的 overflow-x:auto），但一旦它因任何原因进入 tab 序，
+   焦点环必须可见，不能出现「聚焦了却看不出聚焦在哪」。 */
+.stage-tabs:focus-visible {
+    outline: 2px solid var(--acid-dim);
+    outline-offset: 2px;
+}
+
+/* D2：#audioFile 是 .dropzone 的**兄弟**节点（templates/index.html:54 / :67），
+   不是后代，所以 .dropzone:focus-within 永远不会匹配——键盘 Tab 到文件输入时
+   页面没有任何可见反馈（WCAG 2.4.7 Focus Visible 失败）。
+   `:has(+ …:focus-visible)` 用相邻兄弟选择器把环画在 label 上：
+   - 不动 DOM（保持 label[for] 关联与 script.js 绑在 .dropzone 上的 drop/drag 逻辑）
+   - 不动 .visually-hidden 裁剪，不破坏原生 file input 的语义与点击
+   - 颜色/粗细/偏移与 :1208 通用 :focus-visible 完全一致（--acid-dim），
+     保证与 #workspace 内按钮（如 #recalibrateBtn）的焦点环视觉统一
+   - :focus-within 保留作向前兼容兜底（若将来 input 被移入 label 内仍生效）
+   旧浏览器不支持 :has() 时退化为「无环」（与修复前一致），不产生新的错位或布局影响。 */
+.dropzone:focus-within,
+.dropzone:has(+ #audioFile:focus-visible) {
+    outline: 2px solid var(--acid-dim);
+    outline-offset: 2px;
+}
+
+/* ---- 尊重系统的减少动效偏好 ---- */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .01ms !important;
+        scroll-behavior: auto !important;
+    }
 }
