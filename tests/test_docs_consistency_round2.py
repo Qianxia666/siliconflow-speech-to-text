@@ -102,7 +102,7 @@ class ReadmeStructureTests(unittest.TestCase):
 
     def test_structure_tree_lists_every_top_level_entry(self):
         """反向：仓库顶层条目必须全在树里（漏 README.md / .gitignore 即红）。"""
-        ignored = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+        ignored = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
         listed = {rel.split("/", 1)[0] for rel in _tree_paths()}
         actual = sorted(p.name for p in REPO_ROOT.iterdir() if p.name not in ignored)
         missing = [name for name in actual if name not in listed]
