@@ -65,9 +65,7 @@ class CrossSiteGuardTests(unittest.TestCase):
     def test_lan_ip_origin_is_allowed_when_host_is_wildcard(self):
         # 通配监听时，直接用局域网 IP 访问（IP 字面量）仍应可用。
         with patch.object(app_module, "HOST", "0.0.0.0"):
-            response = self._post(
-                "http://192.168.1.10:5000", host="192.168.1.10:5000"
-            )
+            response = self._post("http://192.168.1.10:5000", host="192.168.1.10:5000")
         self.assertNotEqual(response.status_code, 403)
 
     def test_read_only_request_is_not_blocked(self):

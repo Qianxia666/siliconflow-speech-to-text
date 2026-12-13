@@ -64,8 +64,9 @@ class StartupBannerTests(unittest.TestCase):
     """横幅格式与告警文案：改文案必须同步改用例，避免告警悄悄消失。"""
 
     def _banner(self, host, port=5099):
-        with patch.object(app_module, "HOST", host), patch.object(
-            app_module, "SERVER_PORT", port
+        with (
+            patch.object(app_module, "HOST", host),
+            patch.object(app_module, "SERVER_PORT", port),
         ):
             with self.assertLogs(app_module.app.logger, level="INFO") as captured:
                 app_module._log_startup_configuration()
@@ -97,7 +98,9 @@ class ServeCallTests(unittest.TestCase):
         try:
             os.environ["HOST"] = "10.1.2.3"
             os.environ["PORT"] = "5098"
-            with patch.object(waitress, "serve", lambda app, **kwargs: calls.append(kwargs)):
+            with patch.object(
+                waitress, "serve", lambda app, **kwargs: calls.append(kwargs)
+            ):
                 runpy.run_module("app", run_name="__main__")
         finally:
             if original is None:
@@ -107,8 +110,14 @@ class ServeCallTests(unittest.TestCase):
             os.environ.pop("PORT", None)
 
         self.assertEqual(len(calls), 1, "启动段必须调用且只调用一次 serve()")
-        self.assertEqual(calls[0]["host"], "10.1.2.3", f"serve() 的 host 必须来自 HOST 配置：{calls[0]}")
-        self.assertEqual(calls[0]["port"], 5098, f"serve() 的 port 必须来自 PORT 配置：{calls[0]}")
+        self.assertEqual(
+            calls[0]["host"],
+            "10.1.2.3",
+            f"serve() 的 host 必须来自 HOST 配置：{calls[0]}",
+        )
+        self.assertEqual(
+            calls[0]["port"], 5098, f"serve() 的 port 必须来自 PORT 配置：{calls[0]}"
+        )
 
 
 if __name__ == "__main__":
