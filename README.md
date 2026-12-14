@@ -60,7 +60,7 @@ flowchart TD
 ```
 
 - 服务端**不做音频转码或音频分片**：上传文件按原样以 multipart 转发，`model` 字段取 `S2T_MODEL`；能识别哪些容器格式由上游决定。
-- 上游超时（`API_TIMEOUT_SECONDS`）记为 `504`；`408/425/429/500/502/503/504` 等可重试状态码按 `RETRY_ATTEMPTS` 重试：优先遵循上游 `Retry-After`（秒数或 HTTP-date），没有该头时按 `RETRY_BACKOFF_SECONDS` 指数退避并加抖动，两条路径都封顶 60 秒（`nan`/`inf` 这类非法值直接忽略），可 seek 的上传流会回到起始位置再试。
+- 上游超时（`API_TIMEOUT_SECONDS`）记为 `504`；`408/425/429/500/502/503/504` 等可重试状态码的总尝试次数为 `RETRY_ATTEMPTS`（含首次）：优先遵循上游 `Retry-After`（秒数或 HTTP-date），没有该头时按 `RETRY_BACKOFF_SECONDS` 指数退避并加抖动，两条路径都封顶 60 秒（`nan`/`inf` 这类非法值直接忽略），可 seek 的上传流会回到起始位置再试。
 - 上游响应体以流式读取，超过 20 MB 立即中断并返回 `502`，避免单个巨型响应吃光进程内存。
 - 校准分块切分依据 `。！？；;!?\n` 与空白，目标长度 `CHUNK_TARGET_SIZE`；任一块失败则整体回退原始文本，避免输出残缺内容。
 - 摘要/笔记的 Reduce 阶段按需逐层合并（最多 `MAX_REDUCE_LEVELS` = 8 层），上游返回空白内容会被判为失败而不是当成结果。
@@ -187,8 +187,8 @@ curl -s http://127.0.0.1:5000/healthz
 | `RATE_LIMIT_PER_MINUTE` | `60` | 每客户端地址每分钟 `/api/*` 与 `/v1/*` 请求数，范围 `0`–`100000`，`0` 关闭限流 |
 | `TRUST_PROXY` | `0` | 信任的反向代理层数，范围 `0`–`8`；`0` 时忽略 `X-Forwarded-For`，只用 TCP 对端地址 |
 | `API_TIMEOUT_SECONDS` | `300` | 上游请求超时（秒），范围 `5`–`1800` |
-| `RETRY_ATTEMPTS` | `3` | 上游失败重试次数，范围 `1`–`10` |
-| `RETRY_BACKOFF_SECONDS` | `2` | 指数退避基数（秒），范围 `1`–`60`；第 n 次重试等待 `该值 × 2ⁿ + 抖动`，上游给 `Retry-After` 时优先按它等待，两条路径均封顶 60 秒 |
+| `RETRY_ATTEMPTS` | `3` | 上游总尝试次数（含首次），范围 `1`–`10` |
+| `RETRY_BACKOFF_SECONDS` | `2` | 指数退避基数（秒），范围 `1`–`60`；第 n 次失败后等待 `该值 × 2ⁿ⁻¹ + 抖动`（首次重试只等基数），上游给 `Retry-After` 时优先按它等待，两条路径均封顶 60 秒 |
 | `CHUNK_TARGET_SIZE` | `5000` | 长文本分块目标长度，范围 `500`–`50000` |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | 超过该长度才分块处理，范围 `500`–`50000`，且不小于 `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | 分块并发线程数，范围 `1`–`16` |
@@ -223,7 +223,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 - Base URL：`http://<host>:5000/v1`，API Key 填 `API_ACCESS_TOKEN` 的值，模型填 `s2t-calibrated` 或 `s2t-summarized`。
 - 仅读取 `file`、`model`、`response_format` 三个表单字段，其余 OpenAI 参数（`language`、`prompt`、`temperature` 等）会被忽略。
-- `response_format=text` 返回纯文本；`verbose_json` 额外附带 `task`（透传上游给出的任务类型，缺省为 `transcribe`）、`language`（上游未给则为 `unknown`）、`segments`（上游未给则为 `[]`），`duration` 仅在上游返回数值时出现，服务不会伪造时间轴。
+- `response_format=text` 返回纯文本；`verbose_json` 额外附带 `task`（透传上游给出的任务类型，缺省为 `transcribe`）、`language`（上游未给则为 `unknown`）、`segments`（上游未给则为 `[]`；摘要模式 `s2t-summarized` 下恒为 `[]`，此时 `duration`/`language` 仍描述原始音轨），`duration` 仅在上游返回数值时出现，服务不会伪造时间轴。
 - 校准未执行但仍有可用文本时（`s2t-calibrated`），`x_warning.code` 按原因区分：`calibration_skipped`（文本超过 `MAX_TEXT_CHARS` 主动跳过）、`calibration_not_configured`（缺少 API Key / URL / 模型）、`calibration_failed`（上游调用失败）。`response_format=text` 没有 JSON body，同样的 `code` 放在 `X-Warning-Code` 响应头。
 - `s2t-summarized` 摘要有输出但校准降级时，`json` / `verbose_json` 仍返回 `200` 并附 `x_warning`，`code` 为对应的 `calibration_skipped_in_summary_workflow`、`calibration_not_configured_in_summary_workflow` 或 `calibration_failed_in_summary_workflow`。
 - 摘要完全失败时直接返回 OpenAI 风格错误：`502`/`503` 的 `code` 为 `summarization_failed`，输入过长导致的 `413` 为 `invalid_request_error` + `text_too_large`；`response_format=text` 同样返回该错误 JSON。
@@ -252,7 +252,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - **限流** — 进程内滑动窗口（60 秒），按客户端地址计数，超限返回 `429` 与 `Retry-After`；默认只用 TCP 对端地址，只有设置 `TRUST_PROXY=N` 才从 `X-Forwarded-For` 右数第 N 跳取值并校验其为合法 IP。键注册表有上限并按最近命中淘汰，避免键空间无限增长。
 - **上传与请求体上限** — `MAX_CONTENT_LENGTH` 为 `MAX_UPLOAD_MB + 1 MiB`，waitress `max_request_body_size` 取其 2 倍只作兜底（相等时 waitress 会抢在 Flask 之前返回 `text/plain` 的 `413`，丢掉 JSON 错误体与安全响应头）；三个 JSON 文本接口在读入正文前按 `MAX_TEXT_CHARS × 12 B + 64 KiB` 预估拒绝超限请求；超限返回 `413`。
 - **上游响应上限** — 上游正文以流式读取，累计超过 20 MB 立即断开并返回 `502`，防止单个上游响应耗尽进程内存。
-- **密钥脱敏** — 回显上游错误前替换已配置的 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 与所有 `sk-` 前缀令牌，截断到 200 字符；日志中的上游 URL 去掉 userinfo、查询串与片段。
+- **密钥脱敏** — 回显上游错误前替换长度 ≥6 的已配置 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 与所有 `sk-` 前缀令牌，截断到 200 字符；日志中的上游 URL 去掉 userinfo、查询串与片段。
 - **响应头与运行时** — 统一附加 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`；容器以非 root 用户运行。
 
 ### 项目结构
@@ -280,6 +280,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_round7_fixes.py   # 上游读体失败、跨站限流、日志转义、URL 端口、413 文案
 │   ├── test_round8_fixes.py   # 上游详情控制字符、JSON 体积估算、/v1 413 文案
 │   ├── test_round9_fixes.py   # 摘要 verbose_json 分段、上游元数据类型、日志转义长度
+│   ├── test_round10_fixes.py  # verbose_json 保留 duration=0
 │   └── frontend.test.mjs      # 前端逻辑测试（node --test）
 ├── scripts/
 │   └── browser_walkthrough.py # 浏览器渲染走查，失败退出码 1
@@ -403,7 +404,7 @@ flowchart TD
 ```
 
 - No audio transcoding or audio segmentation happens server-side: the upload is forwarded as-is in a multipart request with `model=S2T_MODEL`. Which container formats work is decided by the upstream service.
-- Upstream timeouts (`API_TIMEOUT_SECONDS`) surface as `504`; retryable statuses (`408/425/429/500/502/503/504`) are retried up to `RETRY_ATTEMPTS` times: an upstream `Retry-After` (seconds or HTTP-date) wins, otherwise `RETRY_BACKOFF_SECONDS` grows exponentially with jitter — both paths are capped at 60 s and non-finite values (`nan`/`inf`) are ignored. Seekable upload streams are rewound before each attempt.
+- Upstream timeouts (`API_TIMEOUT_SECONDS`) surface as `504`; retryable statuses (`408/425/429/500/502/503/504`) are attempted at most `RETRY_ATTEMPTS` times in total (the first call included): an upstream `Retry-After` (seconds or HTTP-date) wins, otherwise `RETRY_BACKOFF_SECONDS` grows exponentially with jitter — both paths are capped at 60 s and non-finite values (`nan`/`inf`) are ignored. Seekable upload streams are rewound before each attempt.
 - Upstream bodies are streamed and read up to 20 MB; anything larger is aborted and reported as `502` instead of being buffered into memory.
 - Calibration splits on `。！？；;!?` plus newlines and whitespace; if any chunk fails, the entire calibration falls back to the raw transcript.
 - Reduction merges fragments level by level (at most `MAX_REDUCE_LEVELS` = 8). A blank upstream completion is treated as a failure, never as a result.
@@ -528,8 +529,8 @@ Everything is configured through environment variables. Invalid or out-of-range 
 | `RATE_LIMIT_PER_MINUTE` | `60` | Requests per client address per minute for `/api/*` and `/v1/*`, `0`–`100000`; `0` disables limiting |
 | `TRUST_PROXY` | `0` | Number of trusted proxy hops, `0`–`8`; `0` ignores `X-Forwarded-For` and uses the TCP peer address |
 | `API_TIMEOUT_SECONDS` | `300` | Upstream timeout in seconds, `5`–`1800` |
-| `RETRY_ATTEMPTS` | `3` | Upstream attempts, `1`–`10` |
-| `RETRY_BACKOFF_SECONDS` | `2` | Exponential backoff base in seconds, `1`–`60`; retry n waits `base × 2ⁿ + jitter`, an upstream `Retry-After` takes precedence, and both paths are capped at 60 s |
+| `RETRY_ATTEMPTS` | `3` | Total upstream attempts, the first call included, `1`–`10` |
+| `RETRY_BACKOFF_SECONDS` | `2` | Exponential backoff base in seconds, `1`–`60`; after failure n the wait is `base × 2ⁿ⁻¹ + jitter` (the first retry waits only the base), an upstream `Retry-After` takes precedence, and both paths are capped at 60 s |
 | `CHUNK_TARGET_SIZE` | `5000` | Target chunk length, `500`–`50000` |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | Text longer than this is chunked, `500`–`50000`, never below `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | Chunk-processing threads, `1`–`16` |
@@ -564,7 +565,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 - Base URL: `http://<host>:5000/v1`; API key: the `API_ACCESS_TOKEN` value; model: `s2t-calibrated` or `s2t-summarized`.
 - Only `file`, `model`, and `response_format` are read; other OpenAI parameters (`language`, `prompt`, `temperature`, ...) are ignored.
-- `response_format=text` returns plain text. `verbose_json` adds `task` (the upstream value passed through, defaulting to `transcribe`), `language` (`unknown` when upstream omits it), and `segments` (`[]` when upstream omits them); `duration` appears only if upstream returns a number — timestamps are never fabricated.
+- `response_format=text` returns plain text. `verbose_json` adds `task` (the upstream value passed through, defaulting to `transcribe`), `language` (`unknown` when upstream omits it), and `segments` (`[]` when upstream omits them; always `[]` in `s2t-summarized` mode, where `duration`/`language` still describe the original audio); `duration` appears only if upstream returns a number — timestamps are never fabricated.
 - When calibration did not run but usable text exists (`s2t-calibrated`), `x_warning.code` names the reason: `calibration_skipped` (text over `MAX_TEXT_CHARS`), `calibration_not_configured` (missing API key / URL / model), or `calibration_failed` (upstream call failed).
 - For `s2t-summarized`, a summary that was produced from the raw transcript still returns `200` with `x_warning`, `code` set to `calibration_skipped_in_summary_workflow`, `calibration_not_configured_in_summary_workflow`, or `calibration_failed_in_summary_workflow`.
 - A summarization that produces nothing (`502`/`503`) returns the OpenAI-style error (`code` = `summarization_failed`) instead of `200` plus the raw transcript; `response_format=text` returns the same error JSON.
@@ -593,7 +594,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - **Rate limiting** — an in-process 60-second sliding window keyed by client address returns `429` with `Retry-After`. `X-Forwarded-For` is ignored unless `TRUST_PROXY=N`, in which case the N-th hop from the right must parse as an IP. The key registry is capped and evicts least-recently-used entries.
 - **Upload and body limits** — Flask `MAX_CONTENT_LENGTH` is `MAX_UPLOAD_MB + 1 MiB`, and waitress `max_request_body_size` is twice that as a backstop only (when they are equal, waitress answers `413` as `text/plain` before Flask can return its JSON error body and security headers). The three JSON text endpoints reject bodies larger than `MAX_TEXT_CHARS × 12 B + 64 KiB` before parsing. Oversized requests return `413`.
 - **Upstream response limit** — upstream bodies are streamed and aborted past 20 MB with `502`, so one huge upstream response cannot exhaust process memory.
-- **Secret redaction** — configured credentials plus every `sk-`-prefixed token are masked before upstream error text is echoed (capped at 200 characters); logged upstream URLs drop userinfo, query strings, and fragments.
+- **Secret redaction** — configured credentials of at least 6 characters plus every `sk-`-prefixed token are masked before upstream error text is echoed (capped at 200 characters); logged upstream URLs drop userinfo, query strings, and fragments.
 - **Headers and runtime** — every response carries `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`; the container runs as a non-root user.
 
 ### Project structure
@@ -621,6 +622,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_round7_fixes.py   # Upstream body failure, guard throttling, log escaping, URL port, 413 text
 │   ├── test_round8_fixes.py   # Upstream detail control chars, JSON size estimate, /v1 413 text
 │   ├── test_round9_fixes.py   # Summary verbose_json segments, upstream metadata types, escaped log length
+│   ├── test_round10_fixes.py  # verbose_json keeps duration=0
 │   └── frontend.test.mjs      # Frontend logic tests (node --test)
 ├── scripts/
 │   └── browser_walkthrough.py # Browser rendering walkthrough, exit 1 on failure

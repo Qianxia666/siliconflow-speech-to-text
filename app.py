@@ -1296,7 +1296,7 @@ def _request_s2t_transcription(audio_file):
     if not isinstance(transcription, str) or not transcription.strip():
         raise ServiceError("语音转录服务未能识别出有效文本", 502)
     metadata = (
-        {field: data[field] for field in _VERBOSE_METADATA_FIELDS if data.get(field)}
+        {field: data[field] for field in _VERBOSE_METADATA_FIELDS if field in data}
         if isinstance(data, dict)
         else {}
     )
@@ -1655,8 +1655,9 @@ def limit_json_request_body():
 
     The view-level ``MAX_TEXT_CHARS`` check only runs after the body is parsed,
     so this per-request cap rejects oversized payloads first. A JSON-escaped
-    code point costs at most 8 bytes (``\\uXXXX`` plus surrogate pairs), and the
-    slack covers the field name/braces around the text. The operator's global
+    BMP code point costs at most 6 bytes and a surrogate pair (one Python
+    character) up to 12 bytes, so the estimate uses 12; the slack covers the
+    field name/braces around the text. The operator's global
     ``MAX_CONTENT_LENGTH`` still wins when it is the stricter of the two.
     """
     if request.method == "POST" and request.path in JSON_BODY_PATHS:
