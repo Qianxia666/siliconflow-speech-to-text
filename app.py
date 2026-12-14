@@ -1496,11 +1496,13 @@ def guard_api_surface():
         return None
     origin = request.headers.get("Origin")
     if _is_cross_site_origin(origin):
+        # Origin 是客户端原文，日志前裁断并转义换行，避免伪造日志行。
+        safe_origin = (origin or "")[:120].replace("\r", "\\r").replace("\n", "\\n")
         app.logger.warning(
             "已拦截跨站 %s %s 请求（Origin=%s）",
             request.method,
             request.path,
-            origin,
+            safe_origin,
         )
         return jsonify(
             _error_payload("跨站请求已被拒绝：/api/ 仅允许本机页面调用。")
@@ -1553,25 +1555,6 @@ def limit_json_request_body():
 
 
 @app.before_request
-def enforce_rate_limit():
-    """Throttle proxy endpoints so one client cannot drain upstream quota."""
-    if not request.path.startswith(("/api/", "/v1/")):
-        return None
-    limit = _effective_rate_limit()
-    if limit <= 0:
-        return None
-    retry_after = _RATE_LIMITER.hit(_client_rate_limit_key(), limit)
-    if not retry_after:
-        return None
-    response = jsonify(
-        _error_payload("Too many requests. Please retry later.", "rate_limit_error")
-    )
-    response.status_code = 429
-    response.headers["Retry-After"] = str(retry_after)
-    return response
-
-
-@app.before_request
 def check_openai_auth():
     if request.path.startswith("/v1/"):
         if not API_ACCESS_TOKEN:
@@ -1601,6 +1584,29 @@ def check_openai_auth():
             ), 401
     # 非 /v1/ 路径不做鉴权，显式返回 None 让 Flask 继续处理后续 hook 与视图。
     return None
+
+
+@app.before_request
+def enforce_rate_limit():
+    """Throttle proxy endpoints so one client cannot drain upstream quota.
+
+    注册在 ``check_openai_auth`` 之后：未通过 /v1 令牌校验的请求不会先消耗
+    共享的限流桶（否则任意网页用一个简单请求就能把受害者的 /api 额度打空）。
+    """
+    if not request.path.startswith(("/api/", "/v1/")):
+        return None
+    limit = _effective_rate_limit()
+    if limit <= 0:
+        return None
+    retry_after = _RATE_LIMITER.hit(_client_rate_limit_key(), limit)
+    if not retry_after:
+        return None
+    response = jsonify(
+        _error_payload("Too many requests. Please retry later.", "rate_limit_error")
+    )
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
 
 
 @app.route("/v1/models", methods=["GET"])
@@ -1688,7 +1694,7 @@ def openai_audio_transcriptions():
                         f"transcription. Reason: {opt_message}"
                     ),
                 }
-        elif summary_result.get("status_code") in {502, 503}:
+        elif summary_result.get("status_code") in {413, 502, 503}:
             # 没有产出摘要时不能 200 + 原文：调用方会把原文当成摘要消费。
             # 只有「摘要已生成、但校准降级」才适合 200 + x_warning。
             return jsonify(
