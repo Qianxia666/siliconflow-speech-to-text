@@ -96,6 +96,9 @@ API_TIMEOUT_SECONDS = _positive_int_env("API_TIMEOUT_SECONDS", 300, 5, 1800)
 RETRY_BACKOFF_SECONDS = _positive_int_env("RETRY_BACKOFF_SECONDS", 2, 1, 60)
 MAX_UPLOAD_MB = _positive_int_env("MAX_UPLOAD_MB", 100, 1, 1024)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# /v1 是 OpenAI 兼容面：file_too_large 的文案必须始终一致，否则「刚好超过
+# 单文件上限」（视图抛出）与「超过请求体上限」（413 handler）会给出两种语言。
+OPENAI_FILE_TOO_LARGE_MESSAGE = f"Uploaded file exceeds the {MAX_UPLOAD_MB} MB limit."
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 # 一次请求允许的最大正文字节数：Flask 用 MAX_CONTENT_LENGTH 生成 413。
@@ -517,6 +520,9 @@ def _is_valid_http_url(value):
     try:
         parsed = urlparse(candidate)
         hostname = parsed.hostname
+        # urlparse 只在读取 .port 时才校验端口：不碰它的话
+        # https://host:99999 会被当成可用配置，用户每次转录都要重试后 502。
+        _ = parsed.port
     except ValueError:
         return False
     return parsed.scheme.lower() in {"http", "https"} and bool(hostname)
@@ -1245,9 +1251,12 @@ def _request_s2t_transcription(audio_file):
             _read_bounded_upstream_body(response)
             last_exception = None
         except requests.exceptions.Timeout as exc:
+            # 请求对象已不可用（正文可能只读了一半）：不能留到最后当成功响应解析。
+            response = None
             last_exception = ServiceError("调用语音转录服务超时", 504)
             last_cause = exc
         except requests.exceptions.RequestException as exc:
+            response = None
             last_exception = ServiceError(
                 f"无法连接语音转录服务: {type(exc).__name__}", 502
             )
@@ -1534,6 +1543,36 @@ def _is_cross_site_origin(origin):
     return parsed_origin not in _trusted_origins()
 
 
+def _escape_log_text(value, limit=120):
+    """Sanitize client-controlled text before it reaches a log sink.
+
+    Only escaping CR/LF is not enough: ``%1B`` / ``%0B`` / ``%0C`` decode to
+    real control characters and can drive ANSI sequences (or fake a line
+    break) in whatever tails or renders the log file.
+    """
+    text = str(value or "")[:limit]
+    escaped = []
+    for char in text:
+        if char == "\r":
+            escaped.append("\\r")
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char.isprintable():
+            escaped.append(char)
+        else:
+            escaped.append(f"\\x{ord(char):02x}")
+    return "".join(escaped)
+
+
+def _rate_limited_response(retry_after):
+    response = jsonify(
+        _error_payload("Too many requests. Please retry later.", "rate_limit_error")
+    )
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
 @app.before_request
 def guard_api_surface():
     """Reject cross-site browser writes to the unauthenticated ``/api/*`` surface."""
@@ -1543,11 +1582,18 @@ def guard_api_surface():
         return None
     origin = request.headers.get("Origin")
     if _is_cross_site_origin(origin):
-        # Origin 是客户端原文，日志前裁断并转义换行，避免伪造日志行。
-        safe_origin = (origin or "")[:120].replace("\r", "\\r").replace("\n", "\\n")
+        # 守卫注册在限流之前：不在这里补一次计数，被拒绝的跨站请求就能以
+        # 连接速率无上限地写 WARNING 日志（拒绝路径反而绕过限流）。
+        limit = _effective_rate_limit()
+        if limit > 0:
+            retry_after = _RATE_LIMITER.hit(_client_rate_limit_key(), limit)
+            if retry_after:
+                return _rate_limited_response(retry_after)
+        # Origin 是客户端原文，日志前裁断并转义控制字符，避免伪造日志行。
+        safe_origin = _escape_log_text(origin)
         # request.path 已被服务端百分号解码，%0A/%0D 会变成真实换行；同样是
         # 客户端可控文本，必须与 Origin 一样裁断转义后再进日志。
-        safe_path = request.path[:120].replace("\r", "\\r").replace("\n", "\\n")
+        safe_path = _escape_log_text(request.path)
         app.logger.warning(
             "已拦截跨站 %s %s 请求（Origin=%s）",
             request.method,
@@ -1655,12 +1701,7 @@ def enforce_rate_limit():
     retry_after = _RATE_LIMITER.hit(_client_rate_limit_key(), limit)
     if not retry_after:
         return None
-    response = jsonify(
-        _error_payload("Too many requests. Please retry later.", "rate_limit_error")
-    )
-    response.status_code = 429
-    response.headers["Retry-After"] = str(retry_after)
-    return response
+    return _rate_limited_response(retry_after)
 
 
 @app.route("/v1/models", methods=["GET"])
@@ -1719,9 +1760,9 @@ def openai_audio_transcriptions():
         else:
             error_type = "upstream_error"
             error_code = "s2t_failed"
-        return jsonify(
-            _error_payload(str(exc), error_type, error_code)
-        ), exc.status_code
+        # 超过单文件上限时视图抛的是中文文案；/v1 与 413 handler 必须同一条英文。
+        message = OPENAI_FILE_TOO_LARGE_MESSAGE if exc.status_code == 413 else str(exc)
+        return jsonify(_error_payload(message, error_type, error_code)), exc.status_code
 
     calibrated_text, opt_message, is_calibrated = _perform_text_optimization(
         raw_transcription
@@ -1898,7 +1939,7 @@ def request_entity_too_large(_error):
     if request.path.startswith("/v1/"):
         return jsonify(
             _error_payload(
-                f"Uploaded file exceeds the {MAX_UPLOAD_MB} MB limit.",
+                OPENAI_FILE_TOO_LARGE_MESSAGE,
                 "invalid_request_error",
                 "file_too_large",
             )
