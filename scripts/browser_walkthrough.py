@@ -289,6 +289,9 @@ def run_state_walk(browser, probe_pageerror: bool = False) -> tuple[dict, int]:
 
 def run_states(probe_pageerror: bool = False) -> int:
     """7 态走查入口：跑完落盘并返回退出码（0 全绿 / 1 有失败）。"""
+    # 与默认分支一致，先确保落盘目录存在：否则跑完 7 态才在最后一步
+    # FileNotFoundError，结果全丢且退出码变成崩溃。
+    OUT_STATES_JSON.parent.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,

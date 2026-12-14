@@ -472,6 +472,9 @@ def _upstream_error_detail(response):
 def _extract_api_error_message(response):
     """Extract a short, credential-free error message from an upstream response."""
     detail = _redact_secrets(_upstream_error_detail(response))
+    # 这段文案会进入日志与响应；JSON 里的 \n 会被解析成真实换行，不转义就等于
+    # 允许上游用一行错误信息在控制台伪造出独立的日志行（日志注入）。
+    detail = detail.replace("\r", "\\r").replace("\n", "\\n")
     return detail[:MAX_UPSTREAM_ERROR_CHARS]
 
 
@@ -739,12 +742,14 @@ def _request_chat_completion(messages, model, temperature, operation):
             )
             _read_bounded_upstream_body(response)
             if 200 <= response.status_code < 300:
+                # 响应体必须放进独立变量：复用 payload 会把「上一次的响应」
+                # 变成「下一次的请求体」，重试时发出去的就不是原请求了。
                 try:
-                    payload = response.json()
+                    data = response.json()
                 except (ValueError, TypeError):
-                    payload = None
-                content = _extract_chat_content(payload)
-                finish_reason = _extract_finish_reason(payload)
+                    data = None
+                content = _extract_chat_content(data)
+                finish_reason = _extract_finish_reason(data)
                 if finish_reason in {"length", "content_filter"}:
                     # 200 也可能是被输出上限截断或内容策略拦截的结果；当成成功
                     # 会把尾部丢失的文字静默拼进逐字稿/摘要。重试同一请求不会

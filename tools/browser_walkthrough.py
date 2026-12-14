@@ -338,9 +338,6 @@ def main() -> int:
             return 0
 
         with sync_playwright() as p:
-            report["browser"] = {
-                "version": p.chromium.launch().__class__.__name__,
-            }
             browser = p.chromium.launch(args=["--force-color-profile=srgb"])
             report["browser"] = {"version": browser.version, "headless": True}
 

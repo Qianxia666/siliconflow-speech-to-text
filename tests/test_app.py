@@ -1051,6 +1051,31 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("内容策略", result["message"])
 
+    def test_retry_resends_original_request_after_empty_upstream_answer(self):
+        """2xx 空内容重试时，请求体必须是原请求，而不是上一次的响应体。"""
+        empty = FakeResponse(200, {"choices": [{"message": {"content": ""}}]})
+        ok = FakeResponse(200, {"choices": [{"message": {"content": "完成"}}]})
+        messages = [{"role": "user", "content": "原始文本"}]
+        with (
+            patch.object(app_module, "RETRY_ATTEMPTS", 2),
+            patch.object(app_module.time, "sleep"),
+            patch.object(app_module.requests, "post", side_effect=[empty, ok]) as post,
+        ):
+            result = app_module._request_chat_completion(messages, "model", 0.1, "测试")
+        self.assertEqual(result, {"status": "success", "content": "完成"})
+        self.assertEqual(post.call_count, 2)
+        first_payload = post.call_args_list[0].kwargs["json"]
+        second_payload = post.call_args_list[1].kwargs["json"]
+        self.assertEqual(second_payload, first_payload)
+        self.assertEqual(second_payload["messages"], messages)
+
+    def test_api_error_message_escapes_newlines_to_prevent_log_injection(self):
+        message = app_module._extract_api_error_message(
+            FakeResponse(400, {"error": {"message": "坏请求\n伪造日志行"}})
+        )
+        self.assertNotIn("\n", message)
+        self.assertIn("\\n", message)
+
     def test_optimized_chunks_keep_word_separator(self):
         chunks = ["alpha beta ", "gamma delta"]
         results = [
