@@ -1545,10 +1545,13 @@ def guard_api_surface():
     if _is_cross_site_origin(origin):
         # Origin 是客户端原文，日志前裁断并转义换行，避免伪造日志行。
         safe_origin = (origin or "")[:120].replace("\r", "\\r").replace("\n", "\\n")
+        # request.path 已被服务端百分号解码，%0A/%0D 会变成真实换行；同样是
+        # 客户端可控文本，必须与 Origin 一样裁断转义后再进日志。
+        safe_path = request.path[:120].replace("\r", "\\r").replace("\n", "\\n")
         app.logger.warning(
             "已拦截跨站 %s %s 请求（Origin=%s）",
             request.method,
-            request.path,
+            safe_path,
             safe_origin,
         )
         return jsonify(

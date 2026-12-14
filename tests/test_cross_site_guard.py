@@ -54,6 +54,20 @@ class CrossSiteGuardTests(unittest.TestCase):
         # curl / 本地脚本不带 Origin，必须继续可用。
         self.assertNotEqual(self._post().status_code, 403)
 
+    def test_rejection_log_escapes_newlines_in_path(self):
+        """PATH_INFO 已被百分号解码：%0A 不得在日志里伪造独立行。"""
+        app_module._RATE_LIMITER.reset()
+        with self.assertLogs(app_module.app.logger, level="WARNING") as logs:
+            response = self.client.post(
+                "/api/x%0AFAKE-STOPPED",
+                data=b"",
+                headers={"Origin": "https://evil.example"},
+            )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("\\n", logs.output[0])
+        self.assertNotIn("\nFAKE-STOPPED", "\n".join(logs.output))
+
     def test_allowed_origin_hosts_env_is_honoured(self):
         with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": "stt.example.com"}):
             self.assertNotEqual(self._post("https://stt.example.com").status_code, 403)

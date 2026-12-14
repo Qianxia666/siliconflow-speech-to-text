@@ -335,7 +335,7 @@ def main() -> int:
     try:
         if not wait_port("127.0.0.1", args.port):
             print("FATAL: server did not start on port", args.port)
-            return 0
+            return 1
 
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--force-color-profile=srgb"])
@@ -457,7 +457,11 @@ def main() -> int:
 
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.json_out:
-        Path(args.json_out).write_text(text, encoding="utf-8")
+        out_path = Path(args.json_out)
+        # 目录不存在时直接 write_text 会在跑完全部视口后才 FileNotFoundError，
+        # 整份报告白跑；先补目录。
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
     print(text)
     return 0
 
