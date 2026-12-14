@@ -106,9 +106,11 @@ MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
 # waitress 的上限只作兜底，故取其 2 倍：两者相等时 waitress 会抢先返回自己的
 # text/plain 413，丢掉 Flask 的 JSON 错误体和 after_request 附加的安全响应头。
 WAITRESS_MAX_REQUEST_BODY_BYTES = MAX_REQUEST_BODY_BYTES * 2
-# JSON 请求体上限按字符数估算：\\uXXXX 转义后每字符最多 6 字节，取 8 字节并留固定余量，
-# 以便在校验文本长度之前就拒绝畸形的大体积请求体。
-JSON_BODY_BYTES_PER_CHAR = 8
+# JSON 请求体上限按字符数估算：JSON 转义后一个 BMP 字符最多 6 字节，而
+# 代理对（emoji 等非 BMP 字符，Python 里算 1 个字符）会展开成两段 \\uXXXX，
+# 每个字符最多 12 字节。取 12 并留固定余量，才能保证「字符数等于上限」的
+# 合法请求不被 413 误杀，同时仍在解析前拒绝畸形的大体积请求体。
+JSON_BODY_BYTES_PER_CHAR = 12
 JSON_BODY_SLACK_BYTES = 64 * 1024
 # 需要预检 JSON 正文体积的接口：这些正文在视图里才解析，超限请求在读入前即被拒绝。
 JSON_BODY_PATHS = frozenset({"/api/recalibrate", "/api/summarize", "/api/generatenote"})
@@ -263,9 +265,12 @@ def _client_rate_limit_key():
 class ServiceError(Exception):
     """An expected upstream/configuration error with an HTTP status for callers."""
 
-    def __init__(self, message, status_code=502):
+    def __init__(self, message, status_code=502, *, file_too_large=False):
         super().__init__(message)
         self.status_code = status_code
+        # 仅「本地单文件超限」置 True：/v1 需要把这条换成统一的英文 MB 文案，
+        # 而上游自己返回的 413 不能套用本地上限，否则会给出错误的大小提示。
+        self.file_too_large = file_too_large
 
 
 def _error_payload(message, error_type=None, code=None):
@@ -475,10 +480,9 @@ def _upstream_error_detail(response):
 def _extract_api_error_message(response):
     """Extract a short, credential-free error message from an upstream response."""
     detail = _redact_secrets(_upstream_error_detail(response))
-    # 这段文案会进入日志与响应；JSON 里的 \n 会被解析成真实换行，不转义就等于
-    # 允许上游用一行错误信息在控制台伪造出独立的日志行（日志注入）。
-    detail = detail.replace("\r", "\\r").replace("\n", "\\n")
-    return detail[:MAX_UPSTREAM_ERROR_CHARS]
+    # 这段文案会进入日志与响应；JSON 里的 \n 会解析成真实换行，ESC/VT/FF 还能
+    # 驱动 ANSI 序列。统一按日志文本转义（含 CR/LF 之外的不可打印字符）。
+    return _escape_log_text(detail, MAX_UPSTREAM_ERROR_CHARS)
 
 
 def _bounded_upstream_text(response):
@@ -1207,7 +1211,9 @@ def _request_s2t_transcription(audio_file):
     if file_size == 0:
         raise ServiceError("上传的音频文件不能为空", 400)
     if file_size is not None and file_size > MAX_UPLOAD_BYTES:
-        raise ServiceError(f"上传文件过大，最大支持 {MAX_UPLOAD_MB} MB", 413)
+        raise ServiceError(
+            f"上传文件过大，最大支持 {MAX_UPLOAD_MB} MB", 413, file_too_large=True
+        )
 
     files = {
         "file": (
@@ -1760,8 +1766,9 @@ def openai_audio_transcriptions():
         else:
             error_type = "upstream_error"
             error_code = "s2t_failed"
-        # 超过单文件上限时视图抛的是中文文案；/v1 与 413 handler 必须同一条英文。
-        message = OPENAI_FILE_TOO_LARGE_MESSAGE if exc.status_code == 413 else str(exc)
+        # 只有本地单文件超限才换成统一的英文 MB 文案；上游自己返回的 413
+        # 可能来自时长/额度限制，套用本地上限会误导调用方。
+        message = OPENAI_FILE_TOO_LARGE_MESSAGE if exc.file_too_large else str(exc)
         return jsonify(_error_payload(message, error_type, error_code)), exc.status_code
 
     calibrated_text, opt_message, is_calibrated = _perform_text_optimization(

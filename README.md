@@ -278,6 +278,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_a11y_probe_round2.py  # 页面可访问性口径
 │   ├── test_docs_consistency_round2.py  # README / PR 模板与仓库一致性
 │   ├── test_round7_fixes.py   # 上游读体失败、跨站限流、日志转义、URL 端口、413 文案
+│   ├── test_round8_fixes.py   # 上游详情控制字符、JSON 体积估算、/v1 413 文案
 │   └── frontend.test.mjs      # 前端逻辑测试（node --test）
 ├── scripts/
 │   └── browser_walkthrough.py # 浏览器渲染走查，失败退出码 1
@@ -617,6 +618,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_a11y_probe_round2.py  # Accessibility expectations
 │   ├── test_docs_consistency_round2.py  # README / PR template consistency
 │   ├── test_round7_fixes.py   # Upstream body failure, guard throttling, log escaping, URL port, 413 text
+│   ├── test_round8_fixes.py   # Upstream detail control chars, JSON size estimate, /v1 413 text
 │   └── frontend.test.mjs      # Frontend logic tests (node --test)
 ├── scripts/
 │   └── browser_walkthrough.py # Browser rendering walkthrough, exit 1 on failure
