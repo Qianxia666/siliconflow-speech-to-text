@@ -64,7 +64,7 @@ flowchart TD
 - 上游响应体以流式读取，超过 20 MB 立即中断并返回 `502`，避免单个巨型响应吃光进程内存。
 - 校准分块切分依据 `。！？；;!?\n` 与空白，目标长度 `CHUNK_TARGET_SIZE`；任一块失败则整体回退原始文本，避免输出残缺内容。
 - 摘要/笔记的 Reduce 阶段按需逐层合并（最多 `MAX_REDUCE_LEVELS` = 8 层），上游返回空白内容会被判为失败而不是当成结果。
-- `/api/*` 的业务错误返回扁平 `{"error": "..."}`，框架层错误（限流、跨站拦截、`413`/`404`/`405`/`500`）返回嵌套 `{"error": {"message", "type", "code"}}`；`/v1/*` 一律返回 OpenAI 风格的嵌套结构。
+- `/api/*` 的业务错误（含文本超限的 `413`）返回扁平 `{"error": "..."}`，框架层错误（限流、跨站拦截、请求体超限的 `413`/`404`/`405`/`500`）返回嵌套 `{"error": {"message", "type", "code"}}`；`/v1/*` 一律返回 OpenAI 风格的嵌套结构。
 
 ### 快速开始
 
@@ -281,6 +281,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_round8_fixes.py   # 上游详情控制字符、JSON 体积估算、/v1 413 文案
 │   ├── test_round9_fixes.py   # 摘要 verbose_json 分段、上游元数据类型、日志转义长度
 │   ├── test_round10_fixes.py  # verbose_json 保留 duration=0
+│   ├── test_round11_fixes.py  # verbose_json 忽略非有限 duration
 │   └── frontend.test.mjs      # 前端逻辑测试（node --test）
 ├── scripts/
 │   └── browser_walkthrough.py # 浏览器渲染走查，失败退出码 1
@@ -408,7 +409,7 @@ flowchart TD
 - Upstream bodies are streamed and read up to 20 MB; anything larger is aborted and reported as `502` instead of being buffered into memory.
 - Calibration splits on `。！？；;!?` plus newlines and whitespace; if any chunk fails, the entire calibration falls back to the raw transcript.
 - Reduction merges fragments level by level (at most `MAX_REDUCE_LEVELS` = 8). A blank upstream completion is treated as a failure, never as a result.
-- `/api/*` business errors use the flat `{"error": "..."}`; framework-level errors (rate limiting, cross-site rejection, `413`/`404`/`405`/`500`) use the nested `{"error": {"message", "type", "code"}}`; `/v1/*` always uses the OpenAI-style nested shape.
+- `/api/*` business errors (including the `413` for oversized text) use the flat `{"error": "..."}`; framework-level errors (rate limiting, cross-site rejection, the `413` for an oversized request body, `404`/`405`/`500`) use the nested `{"error": {"message", "type", "code"}}`; `/v1/*` always uses the OpenAI-style nested shape.
 
 ### Quick start
 
@@ -623,6 +624,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_round8_fixes.py   # Upstream detail control chars, JSON size estimate, /v1 413 text
 │   ├── test_round9_fixes.py   # Summary verbose_json segments, upstream metadata types, escaped log length
 │   ├── test_round10_fixes.py  # verbose_json keeps duration=0
+│   ├── test_round11_fixes.py  # verbose_json drops non-finite duration
 │   └── frontend.test.mjs      # Frontend logic tests (node --test)
 ├── scripts/
 │   └── browser_walkthrough.py # Browser rendering walkthrough, exit 1 on failure

@@ -12,9 +12,9 @@
 #
 # 版本口径（为什么是这些数字）：
 #   - Python 固定 "3.11"：本机唯一装好的解释器是 3.11.2（P3/.venv/pyvenv.cfg = 3.11.2），
-#     122 个测试与全部 lint 都只在这个版本上验证过。`Dockerfile:1` 用的是 python:3.13-slim，
+#     全部测试与 lint 都只在这个版本上验证过。`Dockerfile:1` 用的是 python:3.13-slim，
 #     3.13 在本机不可用，因此**不写未验证的矩阵**；Docker 与 CI 的解释器差异已记入本轮报告。
-#   - ruff 钉 `0.17.6`：requirements-dev.txt 是区间 `ruff>=0.6,<1`，不钉死会在上游发版后
+#   - ruff 钉 `0.17.6`：requirements-dev.txt 是区间 `ruff>=0.17.6,<1`，不钉死会在上游发版后
 #     无故变红；0.17.6 是本机 `ruff check .` 实测 "All checks passed!" 的版本。
 #   - node 不写 `actions/setup-node`：本机离线取不到可信 SHA，不编造一个。ubuntu-latest
 #     运行器镜像自带 Node（本机实测 v22.23.5），步骤里先打印 `node --version` 留下证据。

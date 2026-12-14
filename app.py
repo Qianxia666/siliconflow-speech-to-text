@@ -1329,7 +1329,11 @@ def _build_verbose_payload(metadata):
         "segments": segments if isinstance(segments, list) else [],
     }
     duration = metadata.get("duration")
-    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+    if (
+        isinstance(duration, (int, float))
+        and not isinstance(duration, bool)
+        and math.isfinite(duration)
+    ):
         payload["duration"] = float(duration)
     return payload
 

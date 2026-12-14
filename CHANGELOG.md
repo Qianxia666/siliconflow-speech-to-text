@@ -21,7 +21,7 @@
 
 - `/api/*` 跨站守卫不再信任任意 `request.host`（DNS rebinding 页面可用域名同时伪造 Origin 与 Host）；改为只信任回环、`HOST`、`ALLOWED_ORIGIN_HOSTS`，以及通配监听下的 IP 字面量请求主机。
 - `Dockerfile` 内置 `HOST=0.0.0.0`，修复 `docker run -p 5000:5000` 无法连接容器的问题（`app.py` 默认绑定回环）。
-- 默认监听地址改为 `127.0.0.1`，避免无鉴权的 `/api/*` 在未显式配置时暴露到局域网；`HOST` 空白时也安全回落到回环地址。显式使用 `0.0.0.0`、`::` 或 `*` 时，启动横幅会提示所有网卡监听风险。实现位于 `app.py:92-95`、`app.py:1714-1725`；回归覆盖位于 `tests/test_startup_host.py`（7 项）。
+- 默认监听地址改为 `127.0.0.1`，避免无鉴权的 `/api/*` 在未显式配置时暴露到局域网；`HOST` 空白时也安全回落到回环地址。显式使用 `0.0.0.0`、`::` 或 `*` 时，启动横幅会提示所有网卡监听风险。实现位于 `_normalize_listen_host` 与 `HOST` 的兜底赋值、`_log_startup_configuration` 的通配地址分支；回归覆盖位于 `tests/test_startup_host.py`。
 - 修复限流键注册表可能无界增长的问题（`RateLimiter.max_keys` + `_prune`）。
 - 修复仓库 URL 校验测试误扫 `.venv` 等目录导致的误报。
 - 修复 `CODE_OF_CONDUCT.md:47` 报告渠道链接指向账号主页（而非仓库）导致
