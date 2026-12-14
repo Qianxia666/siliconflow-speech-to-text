@@ -250,7 +250,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - **`/api/*` 跨站防护** — 对写请求按**完整来源**（协议 + 主机 + 端口，缺省端口按 `80`/`443`）校验 `Origin`：回环（`127.0.0.1`、`localhost`、`::1`）、`HOST` 的值按实际 `PORT` 比对，`ALLOWED_ORIGIN_HOSTS` 中的条目按主机（`80`/`443`/`PORT`）或完整来源精确比对；可信主机还额外信任**请求 `Host` 头里的端口**（`-p 8080:5000` 的 `:8080`、TLS 反代终止的 `:443`），但主机名本身必须已在可信集内，且回环本就信任 `80`/`443`。通配监听时只额外信任 IP 字面量的请求主机，避免 DNS 重绑定页面通过伪造 `Origin` 与 `Host` 绕过。`Origin: null`、含逗号或空白字符的畸形 `Origin` 一律视为跨站，返回 `403`。
 - **`/v1/*` 鉴权** — 必须 `Authorization: Bearer <API_ACCESS_TOKEN>`；使用 `hmac.compare_digest` 常量时间比较，格式错误或密钥不符返回 `401`，服务端未配置 Token 返回 `503`。
 - **限流** — 进程内滑动窗口（60 秒），按客户端地址计数，超限返回 `429` 与 `Retry-After`；默认只用 TCP 对端地址，只有设置 `TRUST_PROXY=N` 才从 `X-Forwarded-For` 右数第 N 跳取值并校验其为合法 IP。键注册表有上限并按最近命中淘汰，避免键空间无限增长。
-- **上传与请求体上限** — `MAX_CONTENT_LENGTH` 为 `MAX_UPLOAD_MB + 1 MiB`，waitress `max_request_body_size` 取其 2 倍只作兜底（相等时 waitress 会抢在 Flask 之前返回 `text/plain` 的 `413`，丢掉 JSON 错误体与安全响应头）；三个 JSON 文本接口在读入正文前按 `MAX_TEXT_CHARS × 8 B + 64 KiB` 预估拒绝超限请求；超限返回 `413`。
+- **上传与请求体上限** — `MAX_CONTENT_LENGTH` 为 `MAX_UPLOAD_MB + 1 MiB`，waitress `max_request_body_size` 取其 2 倍只作兜底（相等时 waitress 会抢在 Flask 之前返回 `text/plain` 的 `413`，丢掉 JSON 错误体与安全响应头）；三个 JSON 文本接口在读入正文前按 `MAX_TEXT_CHARS × 12 B + 64 KiB` 预估拒绝超限请求；超限返回 `413`。
 - **上游响应上限** — 上游正文以流式读取，累计超过 20 MB 立即断开并返回 `502`，防止单个上游响应耗尽进程内存。
 - **密钥脱敏** — 回显上游错误前替换已配置的 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 与所有 `sk-` 前缀令牌，截断到 200 字符；日志中的上游 URL 去掉 userinfo、查询串与片段。
 - **响应头与运行时** — 统一附加 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`；容器以非 root 用户运行。
@@ -279,6 +279,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_docs_consistency_round2.py  # README / PR 模板与仓库一致性
 │   ├── test_round7_fixes.py   # 上游读体失败、跨站限流、日志转义、URL 端口、413 文案
 │   ├── test_round8_fixes.py   # 上游详情控制字符、JSON 体积估算、/v1 413 文案
+│   ├── test_round9_fixes.py   # 摘要 verbose_json 分段、上游元数据类型、日志转义长度
 │   └── frontend.test.mjs      # 前端逻辑测试（node --test）
 ├── scripts/
 │   └── browser_walkthrough.py # 浏览器渲染走查，失败退出码 1
@@ -590,7 +591,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - **Origin guard for `/api/*`** — browser writes are accepted only when the **full origin** (scheme + host + port, with `80`/`443` filled in for default ports) matches: loopback (`127.0.0.1`, `localhost`, `::1`) and the configured `HOST` are trusted on the real `PORT`, while `ALLOWED_ORIGIN_HOSTS` entries match either a host (`80`/`443`/`PORT`) or one exact origin. Trusted hosts additionally accept the **port from the request `Host` header** (`:8080` from `-p 8080:5000`, `:443` terminated by a TLS proxy), but only when the hostname itself is already trusted, and loopback always trusts `80`/`443`. Under a wildcard bind, only IP-literal request hosts are additionally trusted, so DNS-rebinding pages cannot spoof both `Origin` and `Host`. `Origin: null` and multi-valued or whitespace-containing `Origin` values are rejected with `403`.
 - **`/v1/*` authentication** — requires `Authorization: Bearer <API_ACCESS_TOKEN>`; tokens are compared with `hmac.compare_digest`. Malformed or wrong credentials return `401`; an unset server token returns `503`.
 - **Rate limiting** — an in-process 60-second sliding window keyed by client address returns `429` with `Retry-After`. `X-Forwarded-For` is ignored unless `TRUST_PROXY=N`, in which case the N-th hop from the right must parse as an IP. The key registry is capped and evicts least-recently-used entries.
-- **Upload and body limits** — Flask `MAX_CONTENT_LENGTH` is `MAX_UPLOAD_MB + 1 MiB`, and waitress `max_request_body_size` is twice that as a backstop only (when they are equal, waitress answers `413` as `text/plain` before Flask can return its JSON error body and security headers). The three JSON text endpoints reject bodies larger than `MAX_TEXT_CHARS × 8 B + 64 KiB` before parsing. Oversized requests return `413`.
+- **Upload and body limits** — Flask `MAX_CONTENT_LENGTH` is `MAX_UPLOAD_MB + 1 MiB`, and waitress `max_request_body_size` is twice that as a backstop only (when they are equal, waitress answers `413` as `text/plain` before Flask can return its JSON error body and security headers). The three JSON text endpoints reject bodies larger than `MAX_TEXT_CHARS × 12 B + 64 KiB` before parsing. Oversized requests return `413`.
 - **Upstream response limit** — upstream bodies are streamed and aborted past 20 MB with `502`, so one huge upstream response cannot exhaust process memory.
 - **Secret redaction** — configured credentials plus every `sk-`-prefixed token are masked before upstream error text is echoed (capped at 200 characters); logged upstream URLs drop userinfo, query strings, and fragments.
 - **Headers and runtime** — every response carries `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`; the container runs as a non-root user.
@@ -619,6 +620,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 │   ├── test_docs_consistency_round2.py  # README / PR template consistency
 │   ├── test_round7_fixes.py   # Upstream body failure, guard throttling, log escaping, URL port, 413 text
 │   ├── test_round8_fixes.py   # Upstream detail control chars, JSON size estimate, /v1 413 text
+│   ├── test_round9_fixes.py   # Summary verbose_json segments, upstream metadata types, escaped log length
 │   └── frontend.test.mjs      # Frontend logic tests (node --test)
 ├── scripts/
 │   └── browser_walkthrough.py # Browser rendering walkthrough, exit 1 on failure

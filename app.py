@@ -1321,9 +1321,11 @@ def _build_verbose_payload(metadata):
     ``duration`` 非数值时直接省略，调用方可用字段是否存在判断精度。
     """
     segments = metadata.get("segments")
+    task = metadata.get("task")
+    language = metadata.get("language")
     payload = {
-        "task": metadata.get("task") or "transcribe",
-        "language": metadata.get("language") or "unknown",
+        "task": task if isinstance(task, str) and task else "transcribe",
+        "language": language if isinstance(language, str) and language else "unknown",
         "segments": segments if isinstance(segments, list) else [],
     }
     duration = metadata.get("duration")
@@ -1556,17 +1558,24 @@ def _escape_log_text(value, limit=120):
     real control characters and can drive ANSI sequences (or fake a line
     break) in whatever tails or renders the log file.
     """
-    text = str(value or "")[:limit]
+    text = str(value or "")
     escaped = []
+    used = 0
     for char in text:
         if char == "\r":
-            escaped.append("\\r")
+            piece = "\\r"
         elif char == "\n":
-            escaped.append("\\n")
+            piece = "\\n"
         elif char.isprintable():
-            escaped.append(char)
+            piece = char
         else:
-            escaped.append(f"\\x{ord(char):02x}")
+            piece = f"\\x{ord(char):02x}"
+        # 按输出长度截断：控制字符转义后会膨胀到 4~6 倍，只截输入会让
+        # MAX_UPSTREAM_ERROR_CHARS 失去「回显上限」的意义。
+        if used + len(piece) > limit:
+            break
+        escaped.append(piece)
+        used += len(piece)
     return "".join(escaped)
 
 
@@ -1776,6 +1785,7 @@ def openai_audio_transcriptions():
     )
     final_response = {"text": calibrated_text if is_calibrated else raw_transcription}
     calibration_code = _calibration_warning_code(opt_message)
+    summary_text = None
 
     if model_requested == MODEL_CALIBRATE:
         if not is_calibrated:
@@ -1788,6 +1798,7 @@ def openai_audio_transcriptions():
         summary_result = _perform_summarization(summary_source)
         if summary_result["status"] == "success":
             final_response["text"] = summary_result["summary"]
+            summary_text = summary_result["summary"]
             if not is_calibrated:
                 final_response["x_warning"] = {
                     "code": f"{calibration_code}_in_summary_workflow",
@@ -1830,7 +1841,12 @@ def openai_audio_transcriptions():
             response.headers["X-Warning-Code"] = str(warning["code"])
         return response
     if response_format == "verbose_json":
-        final_response.update(_build_verbose_payload(verbose_metadata))
+        verbose_payload = _build_verbose_payload(verbose_metadata)
+        if summary_text is not None:
+            # text 已经换成摘要，segments 仍是逐字稿分段：两者不同源，
+            # 一起返回会让客户端把原文分段对应到摘要文本上。
+            verbose_payload["segments"] = []
+        final_response.update(verbose_payload)
     return jsonify(final_response)
 
 
