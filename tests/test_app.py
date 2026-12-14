@@ -1017,6 +1017,114 @@ class AppRegressionTests(unittest.TestCase):
             )
         self.assertEqual(response.get_json()["x_warning"]["code"], "calibration_failed")
 
+    def test_chat_completion_rejects_truncated_or_filtered_output(self):
+        truncated = FakeResponse(
+            200,
+            {"choices": [{"message": {"content": "半截"}, "finish_reason": "length"}]},
+        )
+        with (
+            patch.object(app_module, "OPT_API_KEY", "key"),
+            patch.object(app_module, "OPT_API_URL", "https://example.test/chat"),
+            patch.object(app_module.requests, "post", return_value=truncated),
+        ):
+            result = app_module._request_chat_completion([], "model", 0.1, "测试")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("截断", result["message"])
+
+        filtered = FakeResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {"content": "被拦截"},
+                        "finish_reason": "content_filter",
+                    }
+                ]
+            },
+        )
+        with (
+            patch.object(app_module, "OPT_API_KEY", "key"),
+            patch.object(app_module, "OPT_API_URL", "https://example.test/chat"),
+            patch.object(app_module.requests, "post", return_value=filtered),
+        ):
+            result = app_module._request_chat_completion([], "model", 0.1, "测试")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("内容策略", result["message"])
+
+    def test_optimized_chunks_keep_word_separator(self):
+        chunks = ["alpha beta ", "gamma delta"]
+        results = [
+            {"status": "success", "content": "alpha beta"},
+            {"status": "success", "content": "gamma delta"},
+        ]
+        self.assertEqual(
+            app_module._join_optimized_chunks(chunks, results),
+            "alpha beta gamma delta",
+        )
+
+    def test_v1_summary_text_too_long_is_invalid_request(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(
+                app_module,
+                "_perform_summarization",
+                return_value={
+                    "status": "error",
+                    "message": "待总结文本过长",
+                    "status_code": 413,
+                },
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_SUMMARIZE,
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 413)
+        payload = response.get_json()
+        self.assertEqual(payload["error"]["type"], "invalid_request_error")
+        self.assertEqual(payload["error"]["code"], "text_too_large")
+
+    def test_text_response_exposes_calibration_warning_header(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(
+                app_module,
+                "_perform_text_optimization",
+                return_value=("原始转录", "校准失败 (API错误 500: boom)", False),
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_CALIBRATE,
+                    "response_format": "text",
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Warning-Code"], "calibration_failed")
+        self.assertEqual(response.get_data(as_text=True), "原始转录")
+
+    def test_cross_site_rejection_uses_nested_error_shape(self):
+        response = self.client.post(
+            "/api/recalibrate",
+            headers={"Origin": "https://evil.example"},
+            json={"raw_transcription": "文本"},
+        )
+        self.assertEqual(response.status_code, 403)
+        payload = response.get_json()
+        self.assertIsInstance(payload["error"], dict)
+        self.assertEqual(payload["error"]["code"], "cross_site_rejected")
+
     def test_chat_completion_honours_retry_after_header(self):
         responses = [
             FakeResponse(429, {"error": "slow down"}, headers={"Retry-After": "7"}),

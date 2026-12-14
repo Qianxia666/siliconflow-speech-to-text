@@ -119,7 +119,7 @@ docker compose down
 
 #### 本地运行
 
-需要 Python 3.11+（代码使用标准库 `logging.getLevelNamesMapping`，该接口在 3.11 引入；Docker 镜像基于 `python:3.12-slim`，CI 使用 3.11）。
+需要 Python 3.11+（代码使用标准库 `logging.getLevelNamesMapping`，该接口在 3.11 引入；Docker 镜像基于 `python:3.13-slim`，CI 使用 3.11）。
 
 ```bash
 git clone https://github.com/Qianxia666/siliconflow-speech-to-text
@@ -181,7 +181,7 @@ curl -s http://127.0.0.1:5000/healthz
 | `SERVER_THREADS` | `8` | waitress 工作线程数，范围 `1`–`64`；默认值放宽到 8，慢请求不再占满 4 个线程 |
 | `SERVER_CHANNEL_TIMEOUT` | `300` | waitress 单连接超时（秒），范围 `30`–`3600`，用于回收挂住的长连接 |
 | `SERVER_CONNECTION_LIMIT` | `100` | waitress 并发连接上限，范围 `1`–`10000` |
-| `ALLOWED_ORIGIN_HOSTS` | 空 | 额外允许调用 `/api/*` 的浏览器来源，逗号分隔；可写 `example.com`（信任 `80`/`443` 与 `PORT`）、`example.com:8443` 或 `https://example.com:8443`（精确匹配该来源） |
+| `ALLOWED_ORIGIN_HOSTS` | 空 | 额外允许调用 `/api/*` 的浏览器来源，逗号分隔；可写 `example.com`（信任 `80`/`443` 与 `PORT`）、`example.com:8443`（固定端口，`http` 与 `https` 都放行）或 `https://example.com:8443`（精确匹配协议 + 主机 + 端口） |
 | `MAX_UPLOAD_MB` | `100` | 单个音频上限（MB），范围 `1`–`1024`；Flask `MAX_CONTENT_LENGTH` 为「该值 + 1 MiB 表单余量」，waitress `max_request_body_size` 取其 2 倍只作兜底 |
 | `MAX_TEXT_CHARS` | `250000` | 单次文本处理上限，范围 `1000`–`5000000` |
 | `RATE_LIMIT_PER_MINUTE` | `60` | 每客户端地址每分钟 `/api/*` 与 `/v1/*` 请求数，范围 `0`–`100000`，`0` 关闭限流 |
@@ -224,9 +224,9 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - Base URL：`http://<host>:5000/v1`，API Key 填 `API_ACCESS_TOKEN` 的值，模型填 `s2t-calibrated` 或 `s2t-summarized`。
 - 仅读取 `file`、`model`、`response_format` 三个表单字段，其余 OpenAI 参数（`language`、`prompt`、`temperature` 等）会被忽略。
 - `response_format=text` 返回纯文本；`verbose_json` 额外附带 `task`（透传上游给出的任务类型，缺省为 `transcribe`）、`language`（上游未给则为 `unknown`）、`segments`（上游未给则为 `[]`），`duration` 仅在上游返回数值时出现，服务不会伪造时间轴。
-- 校准未执行但仍有可用文本时（`s2t-calibrated`），`x_warning.code` 按原因区分：`calibration_skipped`（文本超过 `MAX_TEXT_CHARS` 主动跳过）、`calibration_not_configured`（缺少 API Key / URL / 模型）、`calibration_failed`（上游调用失败）。
+- 校准未执行但仍有可用文本时（`s2t-calibrated`），`x_warning.code` 按原因区分：`calibration_skipped`（文本超过 `MAX_TEXT_CHARS` 主动跳过）、`calibration_not_configured`（缺少 API Key / URL / 模型）、`calibration_failed`（上游调用失败）。`response_format=text` 没有 JSON body，同样的 `code` 放在 `X-Warning-Code` 响应头。
 - `s2t-summarized` 摘要有输出但校准降级时，`json` / `verbose_json` 仍返回 `200` 并附 `x_warning`，`code` 为对应的 `calibration_skipped_in_summary_workflow`、`calibration_not_configured_in_summary_workflow` 或 `calibration_failed_in_summary_workflow`。
-- 摘要完全失败（`502`/`503`）时直接返回 OpenAI 风格错误（`code` 为 `summarization_failed`），不再用 `200` + 原文冒充摘要；`response_format=text` 同样返回该错误 JSON。
+- 摘要完全失败时直接返回 OpenAI 风格错误：`502`/`503` 的 `code` 为 `summarization_failed`，输入过长导致的 `413` 为 `invalid_request_error` + `text_too_large`；`response_format=text` 同样返回该错误 JSON。
 
 ### API
 
@@ -296,7 +296,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
-├── Dockerfile                 # python:3.12-slim + 非 root + HEALTHCHECK
+├── Dockerfile                 # python:3.13-slim + 非 root + HEALTHCHECK
 ├── LICENSE
 ├── README.md
 ├── requirements-dev.txt
@@ -311,7 +311,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 **页面能打开，但点「开始转录」报 `403 跨站请求已被拒绝`**
 
-用域名或反向代理访问时，浏览器 `Origin` 是域名而不在信任列表里。把该来源加入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔）后重启服务：`stt.example.com` 放行该主机的 `80`/`443` 与 `PORT`，`stt.example.com:8443` 或 `https://stt.example.com:8443` 只放行这一来源（协议 + 主机 + 端口必须完全一致）。用 `127.0.0.1`、`localhost` 或 IP 直连访问默认可用。
+用域名或反向代理访问时，浏览器 `Origin` 是域名而不在信任列表里。把该来源加入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔）后重启服务：`stt.example.com` 放行该主机的 `80`/`443` 与 `PORT`；`stt.example.com:8443` 固定端口但 `http`/`https` 都放行；要锁死协议请写完整来源 `https://stt.example.com:8443`（协议 + 主机 + 端口必须完全一致）。用 `127.0.0.1`、`localhost` 或 IP 直连访问默认可用。
 
 **Docker 容器显示 `Up`，浏览器却连不上**
 
@@ -457,7 +457,7 @@ docker compose down
 
 #### Local run
 
-Python 3.11+ is required (`logging.getLevelNamesMapping` is a 3.11 API; the Docker image uses `python:3.12-slim` and CI runs 3.11).
+Python 3.11+ is required (`logging.getLevelNamesMapping` is a 3.11 API; the Docker image uses `python:3.13-slim` and CI runs 3.11).
 
 ```bash
 git clone https://github.com/Qianxia666/siliconflow-speech-to-text
@@ -519,7 +519,7 @@ Everything is configured through environment variables. Invalid or out-of-range 
 | `SERVER_THREADS` | `8` | waitress worker threads, `1`–`64`; the raised default keeps slow requests from occupying all four default threads |
 | `SERVER_CHANNEL_TIMEOUT` | `300` | waitress per-connection timeout in seconds, `30`–`3600` |
 | `SERVER_CONNECTION_LIMIT` | `100` | waitress connection limit, `1`–`10000` |
-| `ALLOWED_ORIGIN_HOSTS` | empty | Extra origins allowed to call `/api/*` from a browser, comma separated; `example.com` (trusted on `80`/`443` and `PORT`), `example.com:8443`, or `https://example.com:8443` (that exact origin only) |
+| `ALLOWED_ORIGIN_HOSTS` | empty | Extra origins allowed to call `/api/*` from a browser, comma separated; `example.com` (trusted on `80`/`443` and `PORT`), `example.com:8443` (pinned port, both `http` and `https`), or `https://example.com:8443` (that exact scheme/host/port only) |
 | `MAX_UPLOAD_MB` | `100` | Per-file audio limit in MB, `1`–`1024`; Flask `MAX_CONTENT_LENGTH` is this value plus 1 MiB of multipart overhead, and waitress `max_request_body_size` is twice that as a backstop only |
 | `MAX_TEXT_CHARS` | `250000` | Per-request text limit, `1000`–`5000000` |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Requests per client address per minute for `/api/*` and `/v1/*`, `0`–`100000`; `0` disables limiting |
@@ -634,7 +634,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
-├── Dockerfile                 # python:3.12-slim, non-root, HEALTHCHECK
+├── Dockerfile                 # python:3.13-slim, non-root, HEALTHCHECK
 ├── LICENSE
 ├── README.md
 ├── requirements-dev.txt
@@ -649,7 +649,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 **The page loads but transcription returns `403` ("cross-site request rejected")**
 
-When the site is served from a domain or reverse proxy, the browser `Origin` is that domain and is not trusted by default. Add that origin to `ALLOWED_ORIGIN_HOSTS` (comma separated) and restart: `stt.example.com` trusts that host on `80`/`443` and `PORT`, while `stt.example.com:8443` or `https://stt.example.com:8443` trusts only that exact scheme/host/port combination. `127.0.0.1`, `localhost`, and direct IP access work without configuration.
+When the site is served from a domain or reverse proxy, the browser `Origin` is that domain and is not trusted by default. Add that origin to `ALLOWED_ORIGIN_HOSTS` (comma separated) and restart: `stt.example.com` trusts that host on `80`/`443` and `PORT`; `stt.example.com:8443` pins the port but trusts both `http` and `https`; write the full `https://stt.example.com:8443` to pin the scheme as well. `127.0.0.1`, `localhost`, and direct IP access work without configuration.
 
 **The container is `Up` but the browser cannot connect**
 

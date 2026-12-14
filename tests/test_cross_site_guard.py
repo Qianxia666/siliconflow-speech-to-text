@@ -38,7 +38,9 @@ class CrossSiteGuardTests(unittest.TestCase):
     def test_cross_site_origin_is_rejected(self):
         response = self._post("https://evil.example")
         self.assertEqual(response.status_code, 403)
-        self.assertIn("跨站", response.get_json()["error"])
+        payload = response.get_json()
+        self.assertIn("跨站", payload["error"]["message"])
+        self.assertEqual(payload["error"]["code"], "cross_site_rejected")
 
     def test_null_origin_is_rejected(self):
         # Origin: null = file:// 或沙箱 iframe，无法归属到受信页面。

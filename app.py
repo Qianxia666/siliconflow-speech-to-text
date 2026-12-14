@@ -598,6 +598,20 @@ def _extract_chat_content(data):
     return ""
 
 
+def _extract_finish_reason(data):
+    """Return ``choices[0].finish_reason`` from an OpenAI-compatible response."""
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first_choice = choices[0]
+    if not isinstance(first_choice, dict):
+        return None
+    reason = first_choice.get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
 def _uploaded_file_size(audio_file):
     """Return the uploaded stream size without leaving a seekable stream at EOF."""
     stream = getattr(audio_file, "stream", None)
@@ -726,9 +740,20 @@ def _request_chat_completion(messages, model, temperature, operation):
             _read_bounded_upstream_body(response)
             if 200 <= response.status_code < 300:
                 try:
-                    content = _extract_chat_content(response.json())
+                    payload = response.json()
                 except (ValueError, TypeError):
-                    content = ""
+                    payload = None
+                content = _extract_chat_content(payload)
+                finish_reason = _extract_finish_reason(payload)
+                if finish_reason in {"length", "content_filter"}:
+                    # 200 也可能是被输出上限截断或内容策略拦截的结果；当成成功
+                    # 会把尾部丢失的文字静默拼进逐字稿/摘要。重试同一请求不会
+                    # 改变结果，因此直接失败而不是消耗重试预算。
+                    if finish_reason == "length":
+                        error_message = f"{operation}输出达到模型上限被截断"
+                    else:
+                        error_message = f"{operation}输出被上游内容策略拦截"
+                    return {"status": "error", "message": error_message}
                 if content:
                     return {"status": "success", "content": content}
                 error_message = f"{operation}API返回空内容或格式无效"
@@ -943,6 +968,23 @@ _CALIBRATION_SKIPPED_PREFIX = "校准已跳过"
 _CALIBRATION_NOT_CONFIGURED_PREFIX = "校准服务未配置"
 
 
+def _join_optimized_chunks(chunks, results):
+    """Join calibrated chunks without gluing words split on whitespace.
+
+    The extractor strips each upstream answer, so a chunk that ended with a
+    space loses its separator; concatenating the next chunk then produces
+    "betaBBB" for Latin text. Re-append the original trailing whitespace when
+    the model's answer did not keep one.
+    """
+    parts = []
+    for chunk, result in zip(chunks, results, strict=False):
+        content = result.get("content") or ""
+        parts.append(content)
+        if chunk and chunk[-1].isspace() and content and not content[-1].isspace():
+            parts.append(chunk[-1])
+    return "".join(parts)
+
+
 def _perform_text_optimization(raw_text_to_optimize):
     if not isinstance(raw_text_to_optimize, str) or not raw_text_to_optimize.strip():
         return "", "校准失败 (待校准文本为空)", False
@@ -987,7 +1029,7 @@ def _perform_text_optimization(raw_text_to_optimize):
             first_error_message,
         )
         return raw_text_to_optimize, f"校准失败 ({first_error_message})", False
-    full_optimized_text = "".join([res["content"] for res in processed_results])
+    full_optimized_text = _join_optimized_chunks(chunks, processed_results)
     app.logger.info("所有块均已成功校准并合并。")
     return full_optimized_text, "校准成功！", True
 
@@ -1505,7 +1547,11 @@ def guard_api_surface():
             safe_origin,
         )
         return jsonify(
-            _error_payload("跨站请求已被拒绝：/api/ 仅允许本机页面调用。")
+            _error_payload(
+                "跨站请求已被拒绝：/api/ 仅允许本机页面调用。",
+                "invalid_request_error",
+                "cross_site_rejected",
+            )
         ), 403
     return None
 
@@ -1697,13 +1743,15 @@ def openai_audio_transcriptions():
         elif summary_result.get("status_code") in {413, 502, 503}:
             # 没有产出摘要时不能 200 + 原文：调用方会把原文当成摘要消费。
             # 只有「摘要已生成、但校准降级」才适合 200 + x_warning。
+            # 413 是调用方输入过长，不能标成 upstream_error（会诱导无意义重试）。
+            status_code = summary_result["status_code"]
+            if status_code == 413:
+                error_type, error_code = "invalid_request_error", "text_too_large"
+            else:
+                error_type, error_code = "upstream_error", "summarization_failed"
             return jsonify(
-                _error_payload(
-                    summary_result["message"],
-                    "upstream_error",
-                    "summarization_failed",
-                )
-            ), summary_result["status_code"]
+                _error_payload(summary_result["message"], error_type, error_code)
+            ), status_code
         else:
             calibration_detail = (
                 "" if is_calibrated else f" Calibration also failed: {opt_message}."
@@ -1718,7 +1766,13 @@ def openai_audio_transcriptions():
             }
 
     if response_format == "text":
-        return Response(final_response["text"], mimetype="text/plain")
+        response = Response(final_response["text"], mimetype="text/plain")
+        # text 响应没有 JSON body，降级信号只能放响应头，否则调用方
+        # 无法知道「已校准」模型实际返回的是未校准原文。
+        warning = final_response.get("x_warning")
+        if isinstance(warning, dict) and warning.get("code"):
+            response.headers["X-Warning-Code"] = str(warning["code"])
+        return response
     if response_format == "verbose_json":
         final_response.update(_build_verbose_payload(verbose_metadata))
     return jsonify(final_response)
