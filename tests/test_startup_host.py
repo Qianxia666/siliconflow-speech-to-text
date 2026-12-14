@@ -15,10 +15,17 @@
 横幅断言同时锁定两件事：IPv6 字面量要加方括号，通配监听要在启动时给出局域网暴露提示。
 """
 
+import http.client
 import importlib
+import json
 import os
 import runpy
+import socket
+import subprocess
+import sys
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import waitress
@@ -27,6 +34,7 @@ import app as app_module
 
 LOOPBACK = "127.0.0.1"
 LAN_WARNING_FRAGMENT = "局域网内其他机器可访问页面"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class HostResolutionTests(unittest.TestCase):
@@ -131,9 +139,109 @@ class ServeCallTests(unittest.TestCase):
         self.assertEqual(calls[0]["connection_limit"], 100)
         self.assertEqual(
             calls[0]["max_request_body_size"],
-            app_module.MAX_REQUEST_BODY_BYTES,
-            "waitress 的请求体上限必须与 413 文案一致，而不是默认的 1 GiB",
+            2 * app_module.MAX_REQUEST_BODY_BYTES,
+            "waitress 上限只做兜底，必须是 Flask 上限的 2 倍；两者相等时 "
+            "waitress 会抢先返回 text/plain 413，丢掉 JSON 错误体与安全响应头",
         )
+
+
+class WaitressBodyLimitTests(unittest.TestCase):
+    """真实 waitress 进程：超限请求必须由 Flask 生成 JSON 413。
+
+    修复前 ``max_request_body_size`` 与 ``MAX_CONTENT_LENGTH`` 相等，落在两者
+    之间的请求会在 waitress 层被拒，客户端拿到 text/plain 且没有安全响应头，
+    与 ``/api/*`` 的 JSON 契约不符。这里启动真实 ``__main__`` 进程复现该边界：
+    ``MAX_UPLOAD_MB=1`` → Flask 上限 2 MiB、waitress 兜底 4 MiB，发送 3 MiB。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._port = cls._free_port()
+        cls._process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import runpy; runpy.run_module('app', run_name='__main__')",
+            ],
+            cwd=REPO_ROOT,
+            env=dict(
+                os.environ,
+                HOST=LOOPBACK,
+                PORT=str(cls._port),
+                MAX_UPLOAD_MB="1",
+                RATE_LIMIT_PER_MINUTE="0",
+            ),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        cls._wait_until_ready()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._process.terminate()
+        try:
+            cls._process.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover - 仅在进程卡死时触发
+            cls._process.kill()
+            cls._process.wait(timeout=10)
+
+    @staticmethod
+    def _free_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((LOOPBACK, 0))
+            return probe.getsockname()[1]
+
+    @classmethod
+    def _wait_until_ready(cls):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if cls._process.poll() is not None:
+                raise AssertionError(
+                    f"waitress 进程已退出，退出码 {cls._process.returncode}"
+                )
+            try:
+                connection = http.client.HTTPConnection(LOOPBACK, cls._port, timeout=1)
+                try:
+                    connection.request("GET", "/healthz")
+                    if connection.getresponse().status == 200:
+                        return
+                finally:
+                    connection.close()
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise AssertionError("waitress 进程 20 秒内未就绪")
+
+    def _post_multipart(self, path, payload_size):
+        boundary = "waitress-limit"
+        head = (
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            'name="audio_file"; filename="big.wav"\r\n'
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        body = head + b"\0" * payload_size + tail
+        connection = http.client.HTTPConnection(LOOPBACK, self._port, timeout=30)
+        try:
+            connection.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+            response = connection.getresponse()
+            return response.status, response.getheader("Content-Type"), response.read()
+        finally:
+            connection.close()
+
+    def test_oversized_body_is_rejected_by_flask_with_json_and_headers(self):
+        # 3 MiB：大于 Flask 的 2 MiB 上限，仍小于 waitress 的 4 MiB 兜底。
+        status, content_type, body = self._post_multipart(
+            "/api/transcribe", 3 * 1024 * 1024
+        )
+        self.assertEqual(status, 413, "Flask 上限必须先于 waitress 兜底生效")
+        self.assertIn("application/json", content_type or "")
+        self.assertEqual(json.loads(body)["error"]["code"], "request_too_large")
 
 
 if __name__ == "__main__":

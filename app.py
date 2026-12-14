@@ -2,6 +2,7 @@ import heapq
 import hmac
 import ipaddress
 import logging
+import math
 import os
 import random
 import re
@@ -97,9 +98,11 @@ MAX_UPLOAD_MB = _positive_int_env("MAX_UPLOAD_MB", 100, 1, 1024)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
-# 一次请求允许的最大正文字节数：Flask 用它生成 413，waitress 用它拒绝超大请求体。
-# waitress 默认上限是 1 GiB，比 413 文案里的 MAX_UPLOAD_MB 宽松得多，必须显式收紧。
+# 一次请求允许的最大正文字节数：Flask 用 MAX_CONTENT_LENGTH 生成 413。
 MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
+# waitress 的上限只作兜底，故取其 2 倍：两者相等时 waitress 会抢先返回自己的
+# text/plain 413，丢掉 Flask 的 JSON 错误体和 after_request 附加的安全响应头。
+WAITRESS_MAX_REQUEST_BODY_BYTES = MAX_REQUEST_BODY_BYTES * 2
 # JSON 请求体上限按字符数估算：\\uXXXX 转义后每字符最多 6 字节，取 8 字节并留固定余量，
 # 以便在校验文本长度之前就拒绝畸形的大体积请求体。
 JSON_BODY_BYTES_PER_CHAR = 8
@@ -549,13 +552,21 @@ def _opt_configuration_error(model, feature_name):
     return f"{feature_name}服务配置不完整: {', '.join(missing)}"
 
 
+def _s2t_configured():
+    """True when transcription can run: key, model and a valid upstream URL.
+
+    Single predicate shared by ``/`` and ``/healthz`` so the two never disagree.
+    """
+    return bool(S2T_API_KEY and S2T_MODEL and _is_valid_http_url(S2T_API_URL))
+
+
 def _feature_configuration():
     """Report which upstream-backed features are usable with the current settings.
 
     Single source of truth for the page/health check so the two never drift.
     """
     return {
-        "s2t": bool(S2T_API_KEY and S2T_MODEL and _is_valid_http_url(S2T_API_URL)),
+        "s2t": _s2t_configured(),
         "calibration": _opt_configuration_error(CALIBRATION_MODEL, "校准") is None,
         "summary": _opt_configuration_error(SUMMARY_MODEL, "摘要") is None,
         "notes": _opt_configuration_error(NOTES_MODEL, "笔记生成") is None,
@@ -650,6 +661,8 @@ def _retry_after_seconds(response):
     ``None`` means the upstream said nothing usable, so the caller falls back
     to its own backoff. Values above ``MAX_RETRY_AFTER_SECONDS`` are clamped
     rather than honoured, otherwise a single 429 could park a worker for hours.
+    ``nan``/``inf`` (``float()`` accepts both) are not usable delays either:
+    ``time.sleep(nan)`` raises and turns the retry into a 500.
     """
     headers = getattr(response, "headers", None)
     if not headers:
@@ -669,6 +682,8 @@ def _retry_after_seconds(response):
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=timezone.utc)
         seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
     return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
 
 
@@ -677,13 +692,16 @@ def _retry_delay(attempt, response=None):
 
     ``Retry-After`` wins when the upstream sent one (429/503 usually do);
     otherwise the delay grows exponentially with jitter so that concurrent
-    chunks do not keep hammering the upstream in lockstep.
+    chunks do not keep hammering the upstream in lockstep. Both paths are
+    capped at ``MAX_RETRY_AFTER_SECONDS`` — ``RETRY_ATTEMPTS`` allows up to 10
+    attempts, so an uncapped ``base * 2**attempt`` would climb into hours.
     """
     retry_after = _retry_after_seconds(response)
     if retry_after is not None:
         return retry_after
     base_delay = RETRY_BACKOFF_SECONDS * (2**attempt)
-    return base_delay + random.uniform(0, RETRY_BACKOFF_SECONDS)
+    delay = base_delay + random.uniform(0, RETRY_BACKOFF_SECONDS)
+    return min(delay, MAX_RETRY_AFTER_SECONDS)
 
 
 def _request_chat_completion(messages, model, temperature, operation):
@@ -1397,34 +1415,60 @@ def _trusted_origins():
     (trusted on the listen port and on the scheme's default port) or a full
     ``scheme://host[:port]`` origin pinned to one scheme/port pair.
 
+    The port the browser used is not always ``SERVER_PORT``: ``-p 8080:5000``
+    publishes the container port as 8080 and a TLS proxy terminates 443 in
+    front of it. So the port of the request ``Host`` header is trusted too, but
+    only when its hostname is already trusted — inventing ``Host: evil.example``
+    must not widen the whitelist. Loopback additionally trusts 80/443, where a
+    local proxy or port mapping typically exposes the page.
+
     When ``HOST`` is a wildcard (0.0.0.0/::), a request host is trusted only if
     it is an IP literal. DNS-rebinding pages always present a domain name, so
     trusting ``request.host`` unconditionally would re-open the cross-site
     guard they are meant to bypass.
     """
     origins = set()
+    trusted_hosts = set()
+    request_host, request_port = _split_host_port(request.host)
+
     for host in _LOOPBACK_ORIGIN_HOSTS:
-        origins.update(_origin_variants(host, SERVER_PORT))
+        trusted_hosts.add(host)
+        # 缺省端口 80/443 之外还包含实际监听端口。
+        origins.update(_origin_variants(host))
+
     configured = _text_env("ALLOWED_ORIGIN_HOSTS") or ""
     for entry in configured.split(","):
         entry = entry.strip().lower()
         if not entry:
             continue
         if "://" in entry:
+            # 完整来源只放行它自己，不再连带信任该主机的其他端口。
             origin = _parse_origin(entry)
             if origin is not None:
                 origins.add(origin)
             continue
         host, port = _split_host_port(entry)
-        if host:
+        if not host:
+            continue
+        if port:
+            # 显式端口同样是精确匹配，不参与请求 Host 端口的扩展。
             origins.update(_origin_variants(host, port))
+            continue
+        trusted_hosts.add(host)
+        origins.update(_origin_variants(host))
+
     listen_host = (HOST or "").lower()
     if listen_host and listen_host not in _WILDCARD_LISTEN_HOSTS:
+        trusted_hosts.add(listen_host)
         origins.update(_origin_variants(listen_host, SERVER_PORT))
-        return origins
-    request_host, _request_port = _split_host_port(request.host)
-    if request_host and _is_ip_literal(request_host):
+    elif request_host and _is_ip_literal(request_host):
+        trusted_hosts.add(request_host)
         origins.update(_origin_variants(request_host, SERVER_PORT))
+
+    if request_port and request_host in trusted_hosts:
+        origins.update(
+            (scheme, request_host, request_port) for scheme in _DEFAULT_ORIGIN_PORTS
+        )
     return origins
 
 
@@ -1927,5 +1971,5 @@ if __name__ == "__main__":
         threads=SERVER_THREADS,
         channel_timeout=SERVER_CHANNEL_TIMEOUT_SECONDS,
         connection_limit=SERVER_CONNECTION_LIMIT,
-        max_request_body_size=MAX_REQUEST_BODY_BYTES,
+        max_request_body_size=WAITRESS_MAX_REQUEST_BODY_BYTES,
     )

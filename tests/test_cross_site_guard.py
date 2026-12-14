@@ -105,3 +105,61 @@ class CrossSiteGuardTests(unittest.TestCase):
 
     def test_read_only_request_is_not_blocked(self):
         self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+
+class TrustedPortTests(unittest.TestCase):
+    """回归：收紧 Origin 后，端口映射 / TLS 反代 / IP 字面量访问不能被误杀。
+
+    修复前可信端口只取 ``SERVER_PORT``，于是 ``-p 8080:5000``（浏览器来源
+    ``:8080``）、TLS 反代（来源走 ``443``）与直接按 IP 访问全部 403 —— 页面
+    静态资源能加载，但所有 ``/api/*`` 写请求被拒。
+    """
+
+    def setUp(self):
+        app_module.app.config.update(TESTING=True)
+        self.client = app_module.app.test_client()
+
+    def tearDown(self):
+        app_module._RATE_LIMITER.reset()
+
+    def _post(self, origin, host):
+        app_module._RATE_LIMITER.reset()
+        return self.client.post(
+            "/api/summarize",
+            json={"text_to_summarize": "端口载荷"},
+            headers={"Origin": origin, "Host": host},
+        )
+
+    def test_port_mapping_origin_is_allowed(self):
+        # docker -p 8080:5000：浏览器来源是 :8080，容器内 PORT 仍是 5000。
+        response = self._post("http://127.0.0.1:8080", "127.0.0.1:8080")
+        self.assertNotEqual(response.status_code, 403)
+
+    def test_tls_reverse_proxy_origin_is_allowed(self):
+        # 反代在 443 终止 TLS：来源是 https://host（缺省端口 443），Host 可能带也可能不带端口。
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": "stt.example.com"}):
+            for host in ("stt.example.com", "stt.example.com:443"):
+                with self.subTest(host=host):
+                    response = self._post("https://stt.example.com", host)
+                    self.assertNotEqual(response.status_code, 403)
+
+    def test_ip_literal_host_port_is_allowed(self):
+        # 通配监听下直接用局域网 IP + 映射端口访问。
+        with patch.object(app_module, "HOST", "0.0.0.0"):
+            response = self._post("http://192.168.1.10:8080", "192.168.1.10:8080")
+        self.assertNotEqual(response.status_code, 403)
+
+    def test_request_host_port_does_not_widen_untrusted_hosts(self):
+        # Host 端口只在主机名已可信时才进入白名单，否则伪造 Host 就能绕过守卫。
+        with patch.object(app_module, "HOST", "0.0.0.0"):
+            response = self._post("http://evil.example:8080", "evil.example:8080")
+        self.assertEqual(response.status_code, 403)
+
+    def test_loopback_default_ports_are_trusted(self):
+        # 回环额外信任 80/443，避免本机反代场景被误杀。
+        self.assertNotEqual(
+            self._post("http://localhost", "localhost").status_code, 403
+        )
+        self.assertNotEqual(
+            self._post("https://127.0.0.1", "127.0.0.1").status_code, 403
+        )

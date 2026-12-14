@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import re
 import unittest
@@ -412,6 +413,24 @@ class AppRegressionTests(unittest.TestCase):
         self.assertTrue(payload["summary_configured"])
         self.assertFalse(payload["notes_configured"])
         self.assertEqual(payload["max_upload_mb"], 17)
+
+    def test_page_and_healthz_share_one_s2t_configured_predicate(self):
+        # 页面与 /healthz 各写一份内联判断就会漂移：页面显示可用、健康检查报未配置。
+        for configured in (True, False):
+            with (
+                patch.object(app_module, "S2T_API_KEY", "key" if configured else None),
+                patch.object(app_module, "S2T_MODEL", "s2t-model"),
+                patch.object(
+                    app_module, "S2T_API_URL", "https://s2t.example.test/transcribe"
+                ),
+            ):
+                health = self.client.get("/healthz").get_json()
+                page = self.client.get("/").get_data(as_text=True)
+                self.assertEqual(app_module._s2t_configured(), configured)
+                self.assertEqual(health["s2t_configured"], configured)
+                self.assertIn(
+                    f'data-s2t-configured="{"true" if configured else "false"}"', page
+                )
 
     def test_text_environment_values_are_trimmed_and_empty_values_disabled(self):
         with patch.dict(
@@ -1031,6 +1050,49 @@ class AppRegressionTests(unittest.TestCase):
         self.assertIsNotNone(future_delay)
         self.assertGreater(future_delay, 0)
         self.assertLessEqual(future_delay, 21)
+
+    def test_non_finite_retry_after_falls_back_to_a_capped_delay(self):
+        def with_retry_after(value):
+            return FakeResponse(429, {}, headers={"Retry-After": value})
+
+        # float("nan") / float("inf") 都能解析成功，但都不是可用的等待时长：
+        # time.sleep(nan) 会抛 ValueError，把一次重试变成 500。
+        for value in ("nan", "NaN", "inf", "-inf"):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    app_module._retry_after_seconds(with_retry_after(value))
+                )
+                delay = app_module._retry_delay(0, with_retry_after(value))
+                self.assertTrue(math.isfinite(delay))
+                self.assertLessEqual(delay, app_module.MAX_RETRY_AFTER_SECONDS)
+
+    def test_exponential_backoff_is_capped(self):
+        # RETRY_ATTEMPTS 允许 10 次，2^9 × 基数会飙到小时级，必须封顶。
+        with patch.object(app_module, "RETRY_BACKOFF_SECONDS", 60):
+            for attempt in range(app_module.RETRY_ATTEMPTS):
+                with self.subTest(attempt=attempt):
+                    self.assertLessEqual(
+                        app_module._retry_delay(attempt),
+                        app_module.MAX_RETRY_AFTER_SECONDS,
+                    )
+
+    def test_retry_after_nan_does_not_break_the_retry_loop(self):
+        responses = [
+            FakeResponse(429, {"error": "slow down"}, headers={"Retry-After": "nan"}),
+            FakeResponse(200, {"choices": [{"message": {"content": "完成"}}]}),
+        ]
+        with (
+            patch.object(app_module, "RETRY_ATTEMPTS", 2),
+            patch.object(app_module.time, "sleep") as sleep,
+            patch.object(app_module.requests, "post", side_effect=responses),
+        ):
+            result = app_module._request_chat_completion([], "model", 0.1, "测试")
+        self.assertEqual(result, {"status": "success", "content": "完成"})
+        sleep.assert_called_once()
+        self.assertTrue(
+            math.isfinite(sleep.call_args.args[0]),
+            "等待时长必须是有限值，否则 time.sleep() 会抛 ValueError",
+        )
 
     def test_oversized_upstream_body_aborts_the_request(self):
         audio_file = FileStorage(
