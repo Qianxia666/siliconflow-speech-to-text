@@ -3,11 +3,14 @@ import hmac
 import ipaddress
 import logging
 import os
+import random
 import re
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
 import requests
@@ -41,6 +44,18 @@ def _text_env(name, default=None):
         return default
     value = raw_value.strip()
     return value or None
+
+
+def _normalize_listen_host(raw_value):
+    """Turn a configured bind address into the bare form ``serve()`` accepts.
+
+    ``HOST="[::]"``（运维按 URL 习惯写的方括号形式）会被 waitress 当成非法地址
+    直接抛错，启动即崩，因此方括号在这里统一去掉；横幅与 Origin 判断共用同一份值。
+    """
+    host = (raw_value or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].strip()
+    return host or "127.0.0.1"
 
 
 # --- 日志 ---
@@ -82,6 +97,9 @@ MAX_UPLOAD_MB = _positive_int_env("MAX_UPLOAD_MB", 100, 1, 1024)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+# 一次请求允许的最大正文字节数：Flask 用它生成 413，waitress 用它拒绝超大请求体。
+# waitress 默认上限是 1 GiB，比 413 文案里的 MAX_UPLOAD_MB 宽松得多，必须显式收紧。
+MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
 # JSON 请求体上限按字符数估算：\\uXXXX 转义后每字符最多 6 字节，取 8 字节并留固定余量，
 # 以便在校验文本长度之前就拒绝畸形的大体积请求体。
 JSON_BODY_BYTES_PER_CHAR = 8
@@ -89,12 +107,19 @@ JSON_BODY_SLACK_BYTES = 64 * 1024
 # 需要预检 JSON 正文体积的接口：这些正文在视图里才解析，超限请求在读入前即被拒绝。
 JSON_BODY_PATHS = frozenset({"/api/recalibrate", "/api/summarize", "/api/generatenote"})
 SERVER_PORT = _positive_int_env("PORT", 5000, 1, 65535)
+# waitress 并发参数：默认 8 个线程，慢上游请求最多占满这些线程而不会拖垮整个进程；
+# channel_timeout 限制单连接存活时间，connection_limit 限制排队连接数。
+SERVER_THREADS = _positive_int_env("SERVER_THREADS", 8, 1, 64)
+SERVER_CHANNEL_TIMEOUT_SECONDS = _positive_int_env(
+    "SERVER_CHANNEL_TIMEOUT", 300, 30, 3600
+)
+SERVER_CONNECTION_LIMIT = _positive_int_env("SERVER_CONNECTION_LIMIT", 100, 1, 10_000)
 # 监听地址：默认只绑回环 127.0.0.1。/api/* 无 token 鉴权（仅按 Origin 白名单拦截浏览器跨站），
 # 默认不对局域网开放；需外部访问须显式设 HOST，并在前面加反向代理与 API_ACCESS_TOKEN。
 # 注意 _text_env 对空白值返回 None，这里显式兜底，避免 HOST="" 时把 None 传给 serve()。
-HOST = (_text_env("HOST") or "127.0.0.1").strip()
+HOST = _normalize_listen_host(_text_env("HOST"))
 
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BODY_BYTES
 
 # --- OpenAI 兼容 API 配置 ---
 API_ACCESS_TOKEN = _text_env("API_ACCESS_TOKEN")
@@ -108,6 +133,11 @@ MAX_UPSTREAM_ERROR_CHARS = 200
 # 参与脱敏的上游错误体上限：先截断再脱敏会把跨边界的密钥截成半截而漏网，
 # 所以先截到 4KB（远超实际需要的 200 字符）再整体脱敏。
 MAX_UPSTREAM_ERROR_RAW_CHARS = 4000
+# 上游响应体上限：不加限制时上游（或被劫持的端点）可以一次塞爆进程内存。
+MAX_UPSTREAM_BYTES = 20 * 1024 * 1024
+UPSTREAM_READ_CHUNK_BYTES = 64 * 1024
+# 上游 Retry-After 的封顶值：429 可以让调用方等很久，但服务不能因此挂住整个请求。
+MAX_RETRY_AFTER_SECONDS = 60
 # 分层归并的最大层数，超过即判定无法收敛，避免无限递归放大上游调用。
 MAX_REDUCE_LEVELS = 8
 # 上游「成功」却只返回空白时的额外重试次数。上限为 1：空白通常意味着模型抽风或被
@@ -447,6 +477,31 @@ def _bounded_upstream_text(response):
     return (getattr(response, "text", "") or "")[:MAX_UPSTREAM_ERROR_RAW_CHARS]
 
 
+def _read_bounded_upstream_body(response):
+    """Read a streamed upstream body, aborting once it exceeds ``MAX_UPSTREAM_BYTES``.
+
+    ``requests.post(..., stream=True)`` 不会自动把正文读进内存，这里分块累加并
+    在超限时立刻关闭连接，避免上游用一个超大响应把进程内存吃光。
+    """
+    chunks = []
+    total_bytes = 0
+    for chunk in response.iter_content(chunk_size=UPSTREAM_READ_CHUNK_BYTES):
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPSTREAM_BYTES:
+            response.close()
+            raise ServiceError(
+                f"上游响应过大，超过 {MAX_UPSTREAM_BYTES // (1024 * 1024)} MB 上限",
+                502,
+            )
+        chunks.append(chunk)
+    # requests 只允许读取一次正文：缓存下来供后续 ``json()`` / ``text`` 复用。
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+    return response
+
+
 def _is_valid_http_url(value):
     if not isinstance(value, str) or not value.strip():
         return False
@@ -589,9 +644,46 @@ def _processing_error(text, description):
     return None
 
 
-def _retry_delay(attempt):
-    """Return the linear retry delay after a zero-based failed attempt."""
-    return RETRY_BACKOFF_SECONDS * (attempt + 1)
+def _retry_after_seconds(response):
+    """Read ``Retry-After`` (delta-seconds or HTTP-date), capped at 60 s.
+
+    ``None`` means the upstream said nothing usable, so the caller falls back
+    to its own backoff. Values above ``MAX_RETRY_AFTER_SECONDS`` are clamped
+    rather than honoured, otherwise a single 429 could park a worker for hours.
+    """
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw_value = (headers.get("Retry-After") or "").strip()
+    if not raw_value:
+        return None
+    try:
+        seconds = float(raw_value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw_value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at is None:
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
+
+
+def _retry_delay(attempt, response=None):
+    """Delay before the retry that follows a zero-based failed attempt.
+
+    ``Retry-After`` wins when the upstream sent one (429/503 usually do);
+    otherwise the delay grows exponentially with jitter so that concurrent
+    chunks do not keep hammering the upstream in lockstep.
+    """
+    retry_after = _retry_after_seconds(response)
+    if retry_after is not None:
+        return retry_after
+    base_delay = RETRY_BACKOFF_SECONDS * (2**attempt)
+    return base_delay + random.uniform(0, RETRY_BACKOFF_SECONDS)
 
 
 def _request_chat_completion(messages, model, temperature, operation):
@@ -604,13 +696,16 @@ def _request_chat_completion(messages, model, temperature, operation):
     error_message = "未知错误"
 
     for attempt in range(RETRY_ATTEMPTS):
+        response = None
         try:
             response = requests.post(
                 OPT_API_URL,
                 headers=headers,
                 json=payload,
                 timeout=API_TIMEOUT_SECONDS,
+                stream=True,
             )
+            _read_bounded_upstream_body(response)
             if 200 <= response.status_code < 300:
                 try:
                     content = _extract_chat_content(response.json())
@@ -623,6 +718,9 @@ def _request_chat_completion(messages, model, temperature, operation):
                 error_message = f"API错误 {response.status_code}: {_extract_api_error_message(response)}"
                 if response.status_code not in RETRYABLE_STATUS_CODES:
                     return {"status": "error", "message": error_message}
+        except ServiceError as exc:
+            # 上游响应超出体积上限属于确定性失败，重试只会再拉一次巨型响应。
+            return {"status": "error", "message": str(exc)}
         except requests.exceptions.Timeout:
             error_message = "请求超时"
         except requests.exceptions.RequestException as exc:
@@ -632,7 +730,7 @@ def _request_chat_completion(messages, model, temperature, operation):
 
         if attempt == RETRY_ATTEMPTS - 1:
             return {"status": "error", "message": error_message}
-        time.sleep(_retry_delay(attempt))
+        time.sleep(_retry_delay(attempt, response))
 
     return {"status": "error", "message": error_message}
 
@@ -823,19 +921,23 @@ def _optimize_chunk_with_retry(chunk_data):
     return _request_chat_completion(messages, CALIBRATION_MODEL, 0.1, "校准")
 
 
+_CALIBRATION_SKIPPED_PREFIX = "校准已跳过"
+_CALIBRATION_NOT_CONFIGURED_PREFIX = "校准服务未配置"
+
+
 def _perform_text_optimization(raw_text_to_optimize):
     if not isinstance(raw_text_to_optimize, str) or not raw_text_to_optimize.strip():
         return "", "校准失败 (待校准文本为空)", False
     if len(raw_text_to_optimize) > MAX_TEXT_CHARS:
         return (
             raw_text_to_optimize,
-            f"校准已跳过 (文本超过 {MAX_TEXT_CHARS} 个字符)",
+            f"{_CALIBRATION_SKIPPED_PREFIX} (文本超过 {MAX_TEXT_CHARS} 个字符)",
             False,
         )
 
     config_error = _opt_configuration_error(CALIBRATION_MODEL, "校准")
     if config_error:
-        opt_status_message = f"校准已跳过 ({config_error})"
+        opt_status_message = f"{_CALIBRATION_NOT_CONFIGURED_PREFIX} ({config_error})"
         app.logger.warning(
             "OPT API 配置不完整，跳过文本优化。原因: %s", opt_status_message
         )
@@ -870,6 +972,20 @@ def _perform_text_optimization(raw_text_to_optimize):
     full_optimized_text = "".join([res["content"] for res in processed_results])
     app.logger.info("所有块均已成功校准并合并。")
     return full_optimized_text, "校准成功！", True
+
+
+def _calibration_warning_code(opt_message):
+    """Map the calibration status message to a stable ``x_warning.code``.
+
+    「文本过长主动跳过」「没有配置」「上游失败」需要完全不同的处置方式，
+    共用一个 ``calibration_failed`` 会把运维引向错误的排查方向。
+    """
+    message = opt_message or ""
+    if message.startswith(_CALIBRATION_NOT_CONFIGURED_PREFIX):
+        return "calibration_not_configured"
+    if message.startswith(_CALIBRATION_SKIPPED_PREFIX):
+        return "calibration_skipped"
+    return "calibration_failed"
 
 
 # 要点提取逻辑函数
@@ -1059,7 +1175,9 @@ def _request_s2t_transcription(audio_file):
                 data=payload,
                 headers=headers,
                 timeout=API_TIMEOUT_SECONDS,
+                stream=True,
             )
+            _read_bounded_upstream_body(response)
             last_exception = None
         except requests.exceptions.Timeout as exc:
             last_exception = ServiceError("调用语音转录服务超时", 504)
@@ -1078,7 +1196,7 @@ def _request_s2t_transcription(audio_file):
         if initial_position is None:
             break
         if attempt < RETRY_ATTEMPTS - 1:
-            time.sleep(_retry_delay(attempt))
+            time.sleep(_retry_delay(attempt, response))
 
     if response is None:
         if last_exception is not None:
@@ -1210,9 +1328,11 @@ def add_security_headers(response):
 # --- /api/ 跨站请求防护 ---
 # /api/* 只服务自带前端且没有 token 鉴权，浏览器里任意网页都能 POST 过来
 # （multipart / 表单属于 CORS「简单请求」，不触发预检，服务端没有 CORS 头也拦不住）。
-# 因此按 Origin 主机白名单拦截跨站调用，避免替攻击者消耗 S2T / OPT 上游配额。
+# 因此按 Origin 白名单拦截跨站调用，避免替攻击者消耗 S2T / OPT 上游配额。
 _WILDCARD_LISTEN_HOSTS = {"0.0.0.0", "::", "*"}
 _LOOPBACK_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# 同主机不同端口是不同来源，比较时必须带上端口；缺省端口按协议补全。
+_DEFAULT_ORIGIN_PORTS = {"http": 80, "https": 443}
 
 
 def _is_ip_literal(host):
@@ -1223,45 +1343,93 @@ def _is_ip_literal(host):
     return True
 
 
-def _trusted_origin_hosts():
-    """Hosts allowed to POST to ``/api/*`` from a browser.
+def _origin_variants(host, port=None):
+    """Trusted origins for a host: pinned to ``port``, else the usual defaults."""
+    ports = {port} if port else {*_DEFAULT_ORIGIN_PORTS.values(), SERVER_PORT}
+    return {
+        (scheme, host, candidate)
+        for scheme in _DEFAULT_ORIGIN_PORTS
+        for candidate in ports
+    }
 
-    Loopback, the configured listen address, and any host listed in
-    ``ALLOWED_ORIGIN_HOSTS`` (comma separated) for reverse-proxy deployments
-    where the page and the API are served from different host names.
+
+def _split_host_port(value):
+    """Return ``(host, port)`` from ``host[:port]``; ``(None, None)`` if invalid."""
+    try:
+        parsed = urlparse(f"//{value or ''}")
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None, None
+    return (host.lower() if host else None), port
+
+
+def _parse_origin(origin):
+    """Normalise an ``Origin`` header into ``(scheme, host, port)``.
+
+    Returns ``None`` when the value cannot be attributed to a single page:
+    ``Origin: null``, malformed values, and multi-valued headers (embedded
+    comma or whitespace) — browsers never send those, so a lenient parse would
+    only widen the whitelist for whoever crafts the header by hand.
+    """
+    if not isinstance(origin, str) or not origin:
+        return None
+    if "," in origin or any(char.isspace() for char in origin):
+        return None
+    try:
+        parsed = urlparse(origin)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _DEFAULT_ORIGIN_PORTS or not host:
+        return None
+    return scheme, host.lower(), port or _DEFAULT_ORIGIN_PORTS[scheme]
+
+
+def _trusted_origins():
+    """Origins allowed to POST to ``/api/*`` from a browser.
+
+    Loopback, the configured listen address, and any entry in
+    ``ALLOWED_ORIGIN_HOSTS`` for reverse-proxy deployments where the page and
+    the API are served from different origins. Entries may be a bare host
+    (trusted on the listen port and on the scheme's default port) or a full
+    ``scheme://host[:port]`` origin pinned to one scheme/port pair.
 
     When ``HOST`` is a wildcard (0.0.0.0/::), a request host is trusted only if
     it is an IP literal. DNS-rebinding pages always present a domain name, so
     trusting ``request.host`` unconditionally would re-open the cross-site
     guard they are meant to bypass.
     """
-    hosts = set(_LOOPBACK_ORIGIN_HOSTS)
+    origins = set()
+    for host in _LOOPBACK_ORIGIN_HOSTS:
+        origins.update(_origin_variants(host, SERVER_PORT))
     configured = _text_env("ALLOWED_ORIGIN_HOSTS") or ""
-    for host in configured.split(","):
-        host = host.strip().strip("[]").lower()
+    for entry in configured.split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if "://" in entry:
+            origin = _parse_origin(entry)
+            if origin is not None:
+                origins.add(origin)
+            continue
+        host, port = _split_host_port(entry)
         if host:
-            hosts.add(host)
-    listen_host = (HOST or "").strip().strip("[]").lower()
+            origins.update(_origin_variants(host, port))
+    listen_host = (HOST or "").lower()
     if listen_host and listen_host not in _WILDCARD_LISTEN_HOSTS:
-        hosts.add(listen_host)
-        return hosts
-    request_host = _origin_host(f"//{request.host or ''}")
+        origins.update(_origin_variants(listen_host, SERVER_PORT))
+        return origins
+    request_host, _request_port = _split_host_port(request.host)
     if request_host and _is_ip_literal(request_host):
-        hosts.add(request_host)
-    return hosts
-
-
-def _origin_host(origin):
-    """Best-effort host extraction from an ``Origin`` header; never raises."""
-    try:
-        parsed = urlparse(origin)
-    except ValueError:
-        return None
-    return parsed.hostname.lower() if parsed.hostname else None
+        origins.update(_origin_variants(request_host, SERVER_PORT))
+    return origins
 
 
 def _is_cross_site_origin(origin):
-    """True when ``Origin`` names a host this service does not serve.
+    """True when ``Origin`` names an origin this service does not serve.
 
     A missing ``Origin`` (curl, scripts, same-origin GET) is not cross-site.
     ``Origin: null`` (file://, sandboxed iframe) cannot be attributed to a
@@ -1269,10 +1437,10 @@ def _is_cross_site_origin(origin):
     """
     if not origin:
         return False
-    host = _origin_host(origin)
-    if host is None:
+    parsed_origin = _parse_origin(origin)
+    if parsed_origin is None:
         return True
-    return host not in _trusted_origin_hosts()
+    return parsed_origin not in _trusted_origins()
 
 
 @app.before_request
@@ -1455,11 +1623,12 @@ def openai_audio_transcriptions():
         raw_transcription
     )
     final_response = {"text": calibrated_text if is_calibrated else raw_transcription}
+    calibration_code = _calibration_warning_code(opt_message)
 
     if model_requested == MODEL_CALIBRATE:
         if not is_calibrated:
             final_response["x_warning"] = {
-                "code": "calibration_failed",
+                "code": calibration_code,
                 "message": f"Text optimization failed. Returning raw transcription. Reason: {opt_message}",
             }
     else:
@@ -1469,12 +1638,22 @@ def openai_audio_transcriptions():
             final_response["text"] = summary_result["summary"]
             if not is_calibrated:
                 final_response["x_warning"] = {
-                    "code": "calibration_failed_in_summary_workflow",
+                    "code": f"{calibration_code}_in_summary_workflow",
                     "message": (
                         "Calibration failed. Summary was generated from the raw "
                         f"transcription. Reason: {opt_message}"
                     ),
                 }
+        elif summary_result.get("status_code") in {502, 503}:
+            # 没有产出摘要时不能 200 + 原文：调用方会把原文当成摘要消费。
+            # 只有「摘要已生成、但校准降级」才适合 200 + x_warning。
+            return jsonify(
+                _error_payload(
+                    summary_result["message"],
+                    "upstream_error",
+                    "summarization_failed",
+                )
+            ), summary_result["status_code"]
         else:
             calibration_detail = (
                 "" if is_calibrated else f" Calibration also failed: {opt_message}."
@@ -1527,7 +1706,9 @@ def transcribe_and_optimize_audio():
 
     if is_calibrated:
         final_status_message = "转录完成，校准成功！"
-    elif opt_message.startswith("校准已跳过"):
+    elif opt_message.startswith(
+        (_CALIBRATION_SKIPPED_PREFIX, _CALIBRATION_NOT_CONFIGURED_PREFIX)
+    ):
         final_status_message = f"转录完成（{opt_message}）"
     else:
         final_status_message = f"转录完成，但{opt_message}"
@@ -1739,4 +1920,12 @@ def _log_startup_configuration():
 
 if __name__ == "__main__":
     _log_startup_configuration()
-    serve(app, host=HOST, port=SERVER_PORT)
+    serve(
+        app,
+        host=HOST,
+        port=SERVER_PORT,
+        threads=SERVER_THREADS,
+        channel_timeout=SERVER_CHANNEL_TIMEOUT_SECONDS,
+        connection_limit=SERVER_CONNECTION_LIMIT,
+        max_request_body_size=MAX_REQUEST_BODY_BYTES,
+    )

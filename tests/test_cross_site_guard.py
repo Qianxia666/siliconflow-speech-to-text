@@ -56,6 +56,41 @@ class CrossSiteGuardTests(unittest.TestCase):
         with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": "stt.example.com"}):
             self.assertNotEqual(self._post("https://stt.example.com").status_code, 403)
 
+    def test_same_host_on_another_port_is_rejected(self):
+        # 同主机不同端口是不同来源：只比主机名会让任意本机端口上的页面被放行。
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": "stt.example.com"}):
+            self.assertEqual(
+                self._post("https://stt.example.com:8443").status_code, 403
+            )
+        self.assertEqual(self._post("http://localhost:8080").status_code, 403)
+
+    def test_allowed_origin_hosts_accepts_an_explicit_port(self):
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": "stt.example.com:8443"}):
+            self.assertNotEqual(
+                self._post("https://stt.example.com:8443").status_code, 403
+            )
+            self.assertEqual(
+                self._post("https://stt.example.com:9443").status_code, 403
+            )
+
+    def test_allowed_origin_hosts_accepts_a_full_origin(self):
+        entry = "https://proxy.example.com:8443"
+        with patch.dict(os.environ, {"ALLOWED_ORIGIN_HOSTS": entry}):
+            self.assertNotEqual(
+                self._post("https://proxy.example.com:8443").status_code, 403
+            )
+            # 协议不同即不同来源，不能因为主机名相同就放行。
+            self.assertEqual(
+                self._post("http://proxy.example.com:8443").status_code, 403
+            )
+
+    def test_multi_valued_or_whitespace_origin_is_rejected(self):
+        # 手工构造的多值 / 畸形 Origin 无法归属到单个页面，一律按跨站处理。
+        self.assertEqual(
+            self._post("http://localhost:5000, http://evil.example").status_code, 403
+        )
+        self.assertEqual(self._post("http://localhost:5000 evil").status_code, 403)
+
     def test_dns_rebinding_domain_is_rejected_when_host_is_wildcard(self):
         # 攻击页 origin 与 Host 同为域名（DNS 重绑定到 127.0.0.1）时不得放行。
         with patch.object(app_module, "HOST", "0.0.0.0"):

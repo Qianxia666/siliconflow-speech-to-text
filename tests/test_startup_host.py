@@ -59,6 +59,11 @@ class HostResolutionTests(unittest.TestCase):
         self.assertEqual(self._resolve("0.0.0.0"), "0.0.0.0")
         self.assertEqual(self._resolve("192.168.1.10"), "192.168.1.10")
 
+    def test_bracketed_ipv6_host_is_normalised(self):
+        # ``HOST="[::]"`` 是 URL 写法，原样交给 waitress 会启动即崩。
+        self.assertEqual(self._resolve("[::]"), "::")
+        self.assertEqual(self._resolve("[::1]"), "::1")
+
 
 class StartupBannerTests(unittest.TestCase):
     """横幅格式与告警文案：改文案必须同步改用例，避免告警悄悄消失。"""
@@ -117,6 +122,17 @@ class ServeCallTests(unittest.TestCase):
         )
         self.assertEqual(
             calls[0]["port"], 5098, f"serve() 的 port 必须来自 PORT 配置：{calls[0]}"
+        )
+        # 默认值下 waitress 只有 4 个线程且无超时，慢请求可以把服务占满。
+        self.assertGreaterEqual(
+            calls[0]["threads"], 8, f"serve() 必须显式配置并发线程：{calls[0]}"
+        )
+        self.assertEqual(calls[0]["channel_timeout"], 300)
+        self.assertEqual(calls[0]["connection_limit"], 100)
+        self.assertEqual(
+            calls[0]["max_request_body_size"],
+            app_module.MAX_REQUEST_BODY_BYTES,
+            "waitress 的请求体上限必须与 413 文案一致，而不是默认的 1 GiB",
         )
 
 

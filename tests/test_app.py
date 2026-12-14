@@ -3,6 +3,8 @@ import json
 import os
 import re
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
@@ -14,15 +16,27 @@ import app as app_module
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None, text=""):
+    def __init__(self, status_code=200, payload=None, text="", headers=None, body=None):
         self.status_code = status_code
         self._payload = payload
         self.text = text
+        self.headers = headers or {}
+        self._body = body if body is not None else text.encode("utf-8")
+        self.closed = False
 
     def json(self):
         if isinstance(self._payload, Exception):
             raise self._payload
         return self._payload
+
+    def iter_content(self, chunk_size=1):
+        """Mimic ``requests.Response.iter_content`` for streamed reads."""
+        step = max(1, chunk_size)
+        for index in range(0, len(self._body), step):
+            yield self._body[index : index + step]
+
+    def close(self):
+        self.closed = True
 
 
 class NonSeekableStream(io.BytesIO):
@@ -544,7 +558,10 @@ class AppRegressionTests(unittest.TestCase):
             result = app_module._request_chat_completion([], "model", 0.1, "测试")
         self.assertEqual(result, {"status": "success", "content": "完成"})
         self.assertEqual(post.call_count, 2)
-        sleep.assert_called_once_with(2)
+        self.assertTrue(post.call_args.kwargs["stream"], "上游正文必须流式读取才有上限")
+        delay = sleep.call_args.args[0]
+        self.assertGreaterEqual(delay, 2)
+        self.assertLess(delay, 4, "未收到 Retry-After 时应为指数退避 + 抖动")
 
     def test_hierarchical_reduction_bounds_each_request(self):
         request_sizes = []
@@ -690,7 +707,10 @@ class AppRegressionTests(unittest.TestCase):
             transcription = app_module._transcribe_audio_file(audio_file)
         self.assertEqual(transcription, "重试成功")
         self.assertEqual(received_bodies, [b"audio-bytes", b"audio-bytes"])
-        sleep.assert_called_once_with(app_module.RETRY_BACKOFF_SECONDS)
+        sleep.assert_called_once()
+        self.assertGreaterEqual(
+            sleep.call_args.args[0], app_module.RETRY_BACKOFF_SECONDS
+        )
 
     def test_transcription_does_not_retry_non_seekable_upload(self):
         audio_file = FileStorage(
@@ -883,9 +903,156 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(payload["text"], "原文摘要")
         self.assertEqual(
             payload["x_warning"]["code"],
-            "calibration_failed_in_summary_workflow",
+            "calibration_not_configured_in_summary_workflow",
         )
         summarize.assert_called_once_with("原始转录")
+
+    def test_summary_model_returns_error_when_summarization_fails(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(
+                app_module,
+                "_perform_text_optimization",
+                return_value=("校准转录", "校准成功！", True),
+            ),
+            patch.object(
+                app_module,
+                "_perform_summarization",
+                return_value={
+                    "status": "error",
+                    "message": "整合摘要失败",
+                    "status_code": 502,
+                },
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_SUMMARIZE,
+                },
+                content_type="multipart/form-data",
+            )
+        # 没有产出摘要时必须报错：200 + 原文会让调用方把原文当成摘要。
+        self.assertEqual(response.status_code, 502)
+        payload = response.get_json()
+        self.assertEqual(payload["error"]["code"], "summarization_failed")
+        self.assertNotIn("text", payload)
+
+    def _post_v1_calibrate(self):
+        return self.client.post(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer access"},
+            data={
+                "file": (io.BytesIO(b"audio"), "sample.wav"),
+                "model": app_module.MODEL_CALIBRATE,
+            },
+            content_type="multipart/form-data",
+        )
+
+    def test_calibrate_warning_code_reports_skipped_text(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(app_module, "MAX_TEXT_CHARS", 1),
+        ):
+            response = self._post_v1_calibrate()
+        self.assertEqual(response.status_code, 200)
+        # 主动跳过与上游失败是两件事，不能被同一个 code 混为一谈。
+        self.assertEqual(
+            response.get_json()["x_warning"]["code"], "calibration_skipped"
+        )
+
+    def test_calibrate_warning_code_reports_missing_configuration(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(app_module, "OPT_API_KEY", None),
+        ):
+            response = self._post_v1_calibrate()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json()["x_warning"]["code"], "calibration_not_configured"
+        )
+
+    def test_calibrate_warning_code_reports_upstream_failure(self):
+        with (
+            patch.object(app_module, "API_ACCESS_TOKEN", "access"),
+            patch.object(app_module, "_transcribe_audio_file", return_value="原始转录"),
+            patch.object(
+                app_module,
+                "_perform_text_optimization",
+                return_value=("原始转录", "校准失败 (API错误 500: boom)", False),
+            ),
+        ):
+            response = self.client.post(
+                "/v1/audio/transcriptions",
+                headers={"Authorization": "Bearer access"},
+                data={
+                    "file": (io.BytesIO(b"audio"), "sample.wav"),
+                    "model": app_module.MODEL_CALIBRATE,
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.get_json()["x_warning"]["code"], "calibration_failed")
+
+    def test_chat_completion_honours_retry_after_header(self):
+        responses = [
+            FakeResponse(429, {"error": "slow down"}, headers={"Retry-After": "7"}),
+            FakeResponse(200, {"choices": [{"message": {"content": "完成"}}]}),
+        ]
+        with (
+            patch.object(app_module, "RETRY_ATTEMPTS", 2),
+            patch.object(app_module.time, "sleep") as sleep,
+            patch.object(app_module.requests, "post", side_effect=responses),
+        ):
+            result = app_module._request_chat_completion([], "model", 0.1, "测试")
+        self.assertEqual(result, {"status": "success", "content": "完成"})
+        sleep.assert_called_once_with(7)
+
+    def test_retry_after_parsing_handles_seconds_dates_and_garbage(self):
+        now = datetime.now(timezone.utc)
+
+        def with_retry_after(value):
+            return FakeResponse(429, {}, headers={"Retry-After": value})
+
+        self.assertEqual(app_module._retry_after_seconds(with_retry_after("5")), 5.0)
+        self.assertEqual(
+            app_module._retry_after_seconds(with_retry_after("600")),
+            app_module.MAX_RETRY_AFTER_SECONDS,
+        )
+        self.assertIsNone(app_module._retry_after_seconds(with_retry_after("soon")))
+        self.assertIsNone(app_module._retry_after_seconds(FakeResponse(429, {})))
+        future_delay = app_module._retry_after_seconds(
+            with_retry_after(format_datetime(now + timedelta(seconds=20), usegmt=True))
+        )
+        self.assertIsNotNone(future_delay)
+        self.assertGreater(future_delay, 0)
+        self.assertLessEqual(future_delay, 21)
+
+    def test_oversized_upstream_body_aborts_the_request(self):
+        audio_file = FileStorage(
+            stream=io.BytesIO(b"audio-bytes"),
+            filename="sample.wav",
+            content_type="audio/wav",
+        )
+        upstream = FakeResponse(200, {"text": "ok"}, body=b"123456789")
+        with (
+            patch.object(app_module, "S2T_API_KEY", "s2t-key"),
+            patch.object(
+                app_module, "S2T_API_URL", "https://s2t.example.test/transcribe"
+            ),
+            patch.object(app_module, "S2T_MODEL", "s2t-model"),
+            patch.object(app_module, "MAX_UPSTREAM_BYTES", 4),
+            patch.object(app_module.requests, "post", return_value=upstream),
+            self.assertRaises(app_module.ServiceError) as raises,
+        ):
+            app_module._transcribe_audio_file(audio_file)
+        self.assertEqual(raises.exception.status_code, 502)
+        self.assertIn("上游响应过大", str(raises.exception))
+        self.assertTrue(upstream.closed, "超限后必须立刻关闭上游连接")
 
     def test_v1_oversized_request_uses_openai_error_shape(self):
         with (

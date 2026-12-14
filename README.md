@@ -42,7 +42,7 @@ flowchart TD
     V -->|否| R2["400 / 413"]
     V -->|是| S["POST S2T_API_URL 转发音频"]
     S --> W{"2xx 且返回非空 text"}
-    W -->|否| X["按 RETRY_ATTEMPTS 线性退避重试"]
+    W -->|否| X["按 RETRY_ATTEMPTS 重试：Retry-After 优先，否则指数退避"]
     X --> S
     X -->|重试耗尽| R3["502 / 504"]
     W -->|是| T["原始转录文本"]
@@ -55,12 +55,13 @@ flowchart TD
     C3 --> O
     O --> M{"模型为 s2t-summarized"}
     M -->|是| M1["摘要：Map 提取要点 → 分层 Reduce"]
-    M1 --> F["返回摘要；任一步失败则回退文本并附 x_warning"]
-    M -->|否| F2["返回文本；校准失败时附 x_warning"]
+    M1 --> F["返回摘要；摘要失败返回 502/503，仅校准降级时附 x_warning"]
+    M -->|否| F2["返回文本；校准未执行时按原因附 x_warning"]
 ```
 
 - 服务端**不做音频转码或音频分片**：上传文件按原样以 multipart 转发，`model` 字段取 `S2T_MODEL`；能识别哪些容器格式由上游决定。
-- 上游超时（`API_TIMEOUT_SECONDS`）记为 `504`；`408/425/429/500/502/503/504` 等可重试状态码按 `RETRY_ATTEMPTS` + `RETRY_BACKOFF_SECONDS` 线性退避，可 seek 的上传流会回到起始位置再试。
+- 上游超时（`API_TIMEOUT_SECONDS`）记为 `504`；`408/425/429/500/502/503/504` 等可重试状态码按 `RETRY_ATTEMPTS` 重试：优先遵循上游 `Retry-After`（秒数或 HTTP-date，封顶 60 秒），没有该头时按 `RETRY_BACKOFF_SECONDS` 指数退避并加抖动，可 seek 的上传流会回到起始位置再试。
+- 上游响应体以流式读取，超过 20 MB 立即中断并返回 `502`，避免单个巨型响应吃光进程内存。
 - 校准分块切分依据 `。！？；;!?\n` 与空白，目标长度 `CHUNK_TARGET_SIZE`；任一块失败则整体回退原始文本，避免输出残缺内容。
 - 摘要/笔记的 Reduce 阶段按需逐层合并（最多 `MAX_REDUCE_LEVELS` = 8 层），上游返回空白内容会被判为失败而不是当成结果。
 - `/api/*` 返回 `{"error": "..."}`；`/v1/*` 返回 OpenAI 风格 `{"error": {"message", "type", "code"}}`。
@@ -80,7 +81,7 @@ docker run -d --name speech-to-text --env-file .env -p 127.0.0.1:5000:5000 speec
 
 - 镜像内已设 `HOST=0.0.0.0`（`app.py` 默认绑 `127.0.0.1`，不改则 `-p` 转发不到容器）；**不要在 `.env` 里把 `HOST` 改回 `127.0.0.1`**，否则容器端口不可达。
 - `-p` 冒号前是宿主机地址与端口，冒号后是容器端口（默认 `PORT=5000`）。只想本机访问就保持 `127.0.0.1:5000:5000`；需要局域网访问时改为 `-p 5000:5000`，并自行承担 `/api/*` 无鉴权的风险。
-- 端口冲突时换宿主机端口：`-p 8080:5000`，访问 `http://127.0.0.1:8080/`。
+- 端口冲突时换宿主机端口：`-p 8080:5000`，访问 `http://127.0.0.1:8080/`；此时浏览器来源是 `:8080`，与容器内 `PORT=5000` 不同，需要同时设 `ALLOWED_ORIGIN_HOSTS=127.0.0.1:8080`（或直接让宿主机与容器端口一致）。
 - 镜像以非 root 用户 `appuser` 运行，`HEALTHCHECK` 每 30 秒请求一次 `/healthz`（使用容器内 `PORT`）。
 
 常用管理命令：
@@ -175,16 +176,19 @@ curl -s http://127.0.0.1:5000/healthz
 | `SUMMARY_MODEL` | 继承 `OPT_MODEL` | 摘要专用模型 |
 | `NOTES_MODEL` | 继承 `OPT_MODEL` | 笔记专用模型 |
 | `API_ACCESS_TOKEN` | 空 | `/v1/*` 的 Bearer Token；未设置时 `/v1/*` 一律 `503` |
-| `HOST` | `127.0.0.1` | 监听地址；Dockerfile 内固定为 `0.0.0.0`。`0.0.0.0`/`::`/`*` 会在启动时告警 |
+| `HOST` | `127.0.0.1` | 监听地址；Dockerfile 内固定为 `0.0.0.0`。`0.0.0.0`/`::`/`*` 会在启动时告警；`[::]` 这类方括号写法会自动去括号 |
 | `PORT` | `5000` | 监听端口，范围 `1`–`65535` |
-| `ALLOWED_ORIGIN_HOSTS` | 空 | 额外允许调用 `/api/*` 的浏览器来源主机名，逗号分隔（域名或反向代理部署必填） |
-| `MAX_UPLOAD_MB` | `100` | 单个音频上限（MB），范围 `1`–`1024`；Flask `MAX_CONTENT_LENGTH` 为「该值 + 1 MiB 表单余量」 |
+| `SERVER_THREADS` | `8` | waitress 工作线程数，范围 `1`–`64`；默认值放宽到 8，慢请求不再占满 4 个线程 |
+| `SERVER_CHANNEL_TIMEOUT` | `300` | waitress 单连接超时（秒），范围 `30`–`3600`，用于回收挂住的长连接 |
+| `SERVER_CONNECTION_LIMIT` | `100` | waitress 并发连接上限，范围 `1`–`10000` |
+| `ALLOWED_ORIGIN_HOSTS` | 空 | 额外允许调用 `/api/*` 的浏览器来源，逗号分隔；可写 `example.com`（信任 `80`/`443` 与 `PORT`）、`example.com:8443` 或 `https://example.com:8443`（精确匹配该来源） |
+| `MAX_UPLOAD_MB` | `100` | 单个音频上限（MB），范围 `1`–`1024`；Flask `MAX_CONTENT_LENGTH` 与 waitress `max_request_body_size` 均为「该值 + 1 MiB 表单余量」 |
 | `MAX_TEXT_CHARS` | `250000` | 单次文本处理上限，范围 `1000`–`5000000` |
 | `RATE_LIMIT_PER_MINUTE` | `60` | 每客户端地址每分钟 `/api/*` 与 `/v1/*` 请求数，范围 `0`–`100000`，`0` 关闭限流 |
 | `TRUST_PROXY` | `0` | 信任的反向代理层数，范围 `0`–`8`；`0` 时忽略 `X-Forwarded-For`，只用 TCP 对端地址 |
 | `API_TIMEOUT_SECONDS` | `300` | 上游请求超时（秒），范围 `5`–`1800` |
 | `RETRY_ATTEMPTS` | `3` | 上游失败重试次数，范围 `1`–`10` |
-| `RETRY_BACKOFF_SECONDS` | `2` | 线性退避基数（秒），范围 `1`–`60` |
+| `RETRY_BACKOFF_SECONDS` | `2` | 指数退避基数（秒），范围 `1`–`60`；第 n 次重试等待 `该值 × 2ⁿ + 抖动`，上游给 `Retry-After` 时优先按它等待（封顶 60 秒） |
 | `CHUNK_TARGET_SIZE` | `5000` | 长文本分块目标长度，范围 `500`–`50000` |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | 超过该长度才分块处理，范围 `500`–`50000`，且不小于 `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | 分块并发线程数，范围 `1`–`16` |
@@ -220,7 +224,9 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - Base URL：`http://<host>:5000/v1`，API Key 填 `API_ACCESS_TOKEN` 的值，模型填 `s2t-calibrated` 或 `s2t-summarized`。
 - 仅读取 `file`、`model`、`response_format` 三个表单字段，其余 OpenAI 参数（`language`、`prompt`、`temperature` 等）会被忽略。
 - `response_format=text` 返回纯文本；`verbose_json` 额外附带 `task`（固定 `transcribe`）、`language`（上游未给则为 `unknown`）、`segments`（上游未给则为 `[]`），`duration` 仅在上游返回数值时出现，服务不会伪造时间轴。
-- 校准或摘要失败但仍有可用文本时，`json` / `verbose_json` 响应会附 `x_warning`，`code` 为 `calibration_failed`、`calibration_failed_in_summary_workflow` 或 `summarization_failed`。
+- 校准未执行但仍有可用文本时（`s2t-calibrated`），`x_warning.code` 按原因区分：`calibration_skipped`（文本超过 `MAX_TEXT_CHARS` 主动跳过）、`calibration_not_configured`（缺少 API Key / URL / 模型）、`calibration_failed`（上游调用失败）。
+- `s2t-summarized` 摘要有输出但校准降级时，`json` / `verbose_json` 仍返回 `200` 并附 `x_warning`，`code` 为对应的 `calibration_skipped_in_summary_workflow`、`calibration_not_configured_in_summary_workflow` 或 `calibration_failed_in_summary_workflow`。
+- 摘要完全失败（`502`/`503`）时直接返回 OpenAI 风格错误（`code` 为 `summarization_failed`），不再用 `200` + 原文冒充摘要；`response_format=text` 同样返回该错误 JSON。
 
 ### API
 
@@ -241,10 +247,11 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 ### 安全设计
 
 - **默认回环监听** — `HOST` 缺省 `127.0.0.1`；显式使用 `0.0.0.0`/`::`/`*` 时启动横幅提示局域网可访问。空白 `HOST` 也会回落到回环。
-- **`/api/*` 跨站防护** — 对写请求校验 `Origin` 主机：回环（`127.0.0.1`、`localhost`、`::1`）、`HOST` 的值、`ALLOWED_ORIGIN_HOSTS` 中的主机被信任；通配监听时只额外信任 IP 字面量的请求主机，避免 DNS 重绑定页面通过伪造 `Origin` 与 `Host` 绕过。`Origin: null` 视为跨站，返回 `403`。
+- **`/api/*` 跨站防护** — 对写请求按**完整来源**（协议 + 主机 + 端口，缺省端口按 `80`/`443`）校验 `Origin`：回环（`127.0.0.1`、`localhost`、`::1`）、`HOST` 的值按实际 `PORT` 比对，`ALLOWED_ORIGIN_HOSTS` 中的条目按主机（`80`/`443`/`PORT`）或完整来源精确比对；通配监听时只额外信任 IP 字面量的请求主机，避免 DNS 重绑定页面通过伪造 `Origin` 与 `Host` 绕过。`Origin: null`、含逗号或空白字符的畸形 `Origin` 一律视为跨站，返回 `403`。
 - **`/v1/*` 鉴权** — 必须 `Authorization: Bearer <API_ACCESS_TOKEN>`；使用 `hmac.compare_digest` 常量时间比较，格式错误或密钥不符返回 `401`，服务端未配置 Token 返回 `503`。
 - **限流** — 进程内滑动窗口（60 秒），按客户端地址计数，超限返回 `429` 与 `Retry-After`；默认只用 TCP 对端地址，只有设置 `TRUST_PROXY=N` 才从 `X-Forwarded-For` 右数第 N 跳取值并校验其为合法 IP。键注册表有上限并按最近命中淘汰，避免键空间无限增长。
-- **上传与请求体上限** — `MAX_CONTENT_LENGTH = MAX_UPLOAD_MB + 1 MiB`；三个 JSON 文本接口在读入正文前按 `MAX_TEXT_CHARS × 8 B + 64 KiB` 预估拒绝超限请求；超限返回 `413`。
+- **上传与请求体上限** — `MAX_CONTENT_LENGTH` 与 waitress `max_request_body_size` 均为 `MAX_UPLOAD_MB + 1 MiB`；三个 JSON 文本接口在读入正文前按 `MAX_TEXT_CHARS × 8 B + 64 KiB` 预估拒绝超限请求；超限返回 `413`。
+- **上游响应上限** — 上游正文以流式读取，累计超过 20 MB 立即断开并返回 `502`，防止单个上游响应耗尽进程内存。
 - **密钥脱敏** — 回显上游错误前替换已配置的 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 与所有 `sk-` 前缀令牌，截断到 200 字符；日志中的上游 URL 去掉 userinfo、查询串与片段。
 - **响应头与运行时** — 统一附加 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`；容器以非 root 用户运行。
 
@@ -304,7 +311,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 **页面能打开，但点「开始转录」报 `403 跨站请求已被拒绝`**
 
-用域名或反向代理访问时，浏览器 `Origin` 是域名而不在信任列表里。把域名加入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔，不带协议）后重启服务；用 `127.0.0.1`、`localhost` 或 IP 直连访问默认可用。
+用域名或反向代理访问时，浏览器 `Origin` 是域名而不在信任列表里。把该来源加入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔）后重启服务：`stt.example.com` 放行该主机的 `80`/`443` 与 `PORT`，`stt.example.com:8443` 或 `https://stt.example.com:8443` 只放行这一来源（协议 + 主机 + 端口必须完全一致）。用 `127.0.0.1`、`localhost` 或 IP 直连访问默认可用。
 
 **Docker 容器显示 `Up`，浏览器却连不上**
 
@@ -375,7 +382,7 @@ flowchart TD
     V -->|no| R2["400 / 413"]
     V -->|yes| S["POST S2T_API_URL with the audio file"]
     S --> W{"2xx with non-empty text"}
-    W -->|no| X["Retry with linear backoff up to RETRY_ATTEMPTS"]
+    W -->|no| X["Retry up to RETRY_ATTEMPTS: Retry-After first, else exponential backoff"]
     X --> S
     X -->|retries exhausted| R3["502 / 504"]
     W -->|yes| T["Raw transcript"]
@@ -388,12 +395,13 @@ flowchart TD
     C3 --> O
     O --> M{"model is s2t-summarized"}
     M -->|yes| M1["Summary: map key points, then hierarchical reduce"]
-    M1 --> F["Return summary; on failure return text plus x_warning"]
-    M -->|no| F2["Return text; add x_warning if calibration failed"]
+    M1 --> F["Return summary; summarization failure returns 502/503, x_warning only when calibration degraded"]
+    M -->|no| F2["Return text; x_warning names why calibration did not run"]
 ```
 
 - No audio transcoding or audio segmentation happens server-side: the upload is forwarded as-is in a multipart request with `model=S2T_MODEL`. Which container formats work is decided by the upstream service.
-- Upstream timeouts (`API_TIMEOUT_SECONDS`) surface as `504`; retryable statuses (`408/425/429/500/502/503/504`) are retried with linear backoff (`RETRY_ATTEMPTS`, `RETRY_BACKOFF_SECONDS`), rewinding seekable upload streams before each attempt.
+- Upstream timeouts (`API_TIMEOUT_SECONDS`) surface as `504`; retryable statuses (`408/425/429/500/502/503/504`) are retried up to `RETRY_ATTEMPTS` times: an upstream `Retry-After` (seconds or HTTP-date, capped at 60 s) wins, otherwise `RETRY_BACKOFF_SECONDS` grows exponentially with jitter. Seekable upload streams are rewound before each attempt.
+- Upstream bodies are streamed and read up to 20 MB; anything larger is aborted and reported as `502` instead of being buffered into memory.
 - Calibration splits on `。！？；;!?` plus newlines and whitespace; if any chunk fails, the entire calibration falls back to the raw transcript.
 - Reduction merges fragments level by level (at most `MAX_REDUCE_LEVELS` = 8). A blank upstream completion is treated as a failure, never as a result.
 - `/api/*` errors use `{"error": "..."}`; `/v1/*` errors use the OpenAI-style `{"error": {"message", "type", "code"}}`.
@@ -413,7 +421,7 @@ docker run -d --name speech-to-text --env-file .env -p 127.0.0.1:5000:5000 speec
 
 - The image sets `HOST=0.0.0.0` because `app.py` binds `127.0.0.1` by default; do not override it back to loopback inside the container, or `-p` will not reach the app.
 - The host part of `-p` controls exposure. Keep `127.0.0.1:5000:5000` for local-only access; `-p 5000:5000` exposes the unauthenticated `/api/*` to your network.
-- Use `-p 8080:5000` if port 5000 is taken, then open `http://127.0.0.1:8080/`.
+- Use `-p 8080:5000` if port 5000 is taken, then open `http://127.0.0.1:8080/`; the browser origin is then `:8080` while the container listens on `PORT=5000`, so also set `ALLOWED_ORIGIN_HOSTS=127.0.0.1:8080` (or keep the host and container ports identical).
 - The container runs as `appuser`; `HEALTHCHECK` polls `/healthz` every 30 seconds using the container's `PORT`.
 
 | Task | Command |
@@ -506,16 +514,19 @@ Everything is configured through environment variables. Invalid or out-of-range 
 | `SUMMARY_MODEL` | inherits `OPT_MODEL` | Summarization model |
 | `NOTES_MODEL` | inherits `OPT_MODEL` | Notes model |
 | `API_ACCESS_TOKEN` | empty | Bearer token for `/v1/*`; unset means every `/v1/*` call returns `503` |
-| `HOST` | `127.0.0.1` | Bind address; pinned to `0.0.0.0` in the Dockerfile. `0.0.0.0`/`::`/`*` trigger a startup warning |
+| `HOST` | `127.0.0.1` | Bind address; pinned to `0.0.0.0` in the Dockerfile. `0.0.0.0`/`::`/`*` trigger a startup warning; bracketed forms such as `[::]` are normalised |
 | `PORT` | `5000` | Listen port, `1`–`65535` |
-| `ALLOWED_ORIGIN_HOSTS` | empty | Extra hostnames allowed to call `/api/*` from a browser, comma separated (required for domain or reverse-proxy deployments) |
-| `MAX_UPLOAD_MB` | `100` | Per-file audio limit in MB, `1`–`1024`; Flask `MAX_CONTENT_LENGTH` is this value plus 1 MiB of multipart overhead |
+| `SERVER_THREADS` | `8` | waitress worker threads, `1`–`64`; the raised default keeps slow requests from occupying all four default threads |
+| `SERVER_CHANNEL_TIMEOUT` | `300` | waitress per-connection timeout in seconds, `30`–`3600` |
+| `SERVER_CONNECTION_LIMIT` | `100` | waitress connection limit, `1`–`10000` |
+| `ALLOWED_ORIGIN_HOSTS` | empty | Extra origins allowed to call `/api/*` from a browser, comma separated; `example.com` (trusted on `80`/`443` and `PORT`), `example.com:8443`, or `https://example.com:8443` (that exact origin only) |
+| `MAX_UPLOAD_MB` | `100` | Per-file audio limit in MB, `1`–`1024`; both Flask `MAX_CONTENT_LENGTH` and waitress `max_request_body_size` are this value plus 1 MiB of multipart overhead |
 | `MAX_TEXT_CHARS` | `250000` | Per-request text limit, `1000`–`5000000` |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Requests per client address per minute for `/api/*` and `/v1/*`, `0`–`100000`; `0` disables limiting |
 | `TRUST_PROXY` | `0` | Number of trusted proxy hops, `0`–`8`; `0` ignores `X-Forwarded-For` and uses the TCP peer address |
 | `API_TIMEOUT_SECONDS` | `300` | Upstream timeout in seconds, `5`–`1800` |
 | `RETRY_ATTEMPTS` | `3` | Upstream attempts, `1`–`10` |
-| `RETRY_BACKOFF_SECONDS` | `2` | Linear backoff base in seconds, `1`–`60` |
+| `RETRY_BACKOFF_SECONDS` | `2` | Exponential backoff base in seconds, `1`–`60`; retry n waits `base × 2ⁿ + jitter`, and an upstream `Retry-After` takes precedence (capped at 60 s) |
 | `CHUNK_TARGET_SIZE` | `5000` | Target chunk length, `500`–`50000` |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | Text longer than this is chunked, `500`–`50000`, never below `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | Chunk-processing threads, `1`–`16` |
@@ -551,7 +562,9 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 - Base URL: `http://<host>:5000/v1`; API key: the `API_ACCESS_TOKEN` value; model: `s2t-calibrated` or `s2t-summarized`.
 - Only `file`, `model`, and `response_format` are read; other OpenAI parameters (`language`, `prompt`, `temperature`, ...) are ignored.
 - `response_format=text` returns plain text. `verbose_json` adds `task` (always `transcribe`), `language` (`unknown` when upstream omits it), and `segments` (`[]` when upstream omits them); `duration` appears only if upstream returns a number — timestamps are never fabricated.
-- If calibration or summarization fails but usable text exists, `json`/`verbose_json` responses include `x_warning` with `code` set to `calibration_failed`, `calibration_failed_in_summary_workflow`, or `summarization_failed`.
+- When calibration did not run but usable text exists (`s2t-calibrated`), `x_warning.code` names the reason: `calibration_skipped` (text over `MAX_TEXT_CHARS`), `calibration_not_configured` (missing API key / URL / model), or `calibration_failed` (upstream call failed).
+- For `s2t-summarized`, a summary that was produced from the raw transcript still returns `200` with `x_warning`, `code` set to `calibration_skipped_in_summary_workflow`, `calibration_not_configured_in_summary_workflow`, or `calibration_failed_in_summary_workflow`.
+- A summarization that produces nothing (`502`/`503`) returns the OpenAI-style error (`code` = `summarization_failed`) instead of `200` plus the raw transcript; `response_format=text` returns the same error JSON.
 
 ### API
 
@@ -572,10 +585,11 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 ### Security design
 
 - **Loopback by default** — `HOST` defaults to `127.0.0.1`; wildcard binds (`0.0.0.0`, `::`, `*`) log a LAN-exposure warning. A blank `HOST` also falls back to loopback.
-- **Origin guard for `/api/*`** — browser writes are accepted only when the `Origin` host is loopback (`127.0.0.1`, `localhost`, `::1`), the configured `HOST`, or listed in `ALLOWED_ORIGIN_HOSTS`. Under a wildcard bind, only IP-literal request hosts are additionally trusted, so DNS-rebinding pages cannot spoof both `Origin` and `Host`. `Origin: null` is rejected with `403`.
+- **Origin guard for `/api/*`** — browser writes are accepted only when the **full origin** (scheme + host + port, with `80`/`443` filled in for default ports) matches: loopback (`127.0.0.1`, `localhost`, `::1`) and the configured `HOST` are trusted on the real `PORT`, while `ALLOWED_ORIGIN_HOSTS` entries match either a host (`80`/`443`/`PORT`) or one exact origin. Under a wildcard bind, only IP-literal request hosts are additionally trusted, so DNS-rebinding pages cannot spoof both `Origin` and `Host`. `Origin: null` and multi-valued or whitespace-containing `Origin` values are rejected with `403`.
 - **`/v1/*` authentication** — requires `Authorization: Bearer <API_ACCESS_TOKEN>`; tokens are compared with `hmac.compare_digest`. Malformed or wrong credentials return `401`; an unset server token returns `503`.
 - **Rate limiting** — an in-process 60-second sliding window keyed by client address returns `429` with `Retry-After`. `X-Forwarded-For` is ignored unless `TRUST_PROXY=N`, in which case the N-th hop from the right must parse as an IP. The key registry is capped and evicts least-recently-used entries.
-- **Upload and body limits** — `MAX_CONTENT_LENGTH = MAX_UPLOAD_MB + 1 MiB`. The three JSON text endpoints reject bodies larger than `MAX_TEXT_CHARS × 8 B + 64 KiB` before parsing. Oversized requests return `413`.
+- **Upload and body limits** — waitress `max_request_body_size` and Flask `MAX_CONTENT_LENGTH` are both `MAX_UPLOAD_MB + 1 MiB`. The three JSON text endpoints reject bodies larger than `MAX_TEXT_CHARS × 8 B + 64 KiB` before parsing. Oversized requests return `413`.
+- **Upstream response limit** — upstream bodies are streamed and aborted past 20 MB with `502`, so one huge upstream response cannot exhaust process memory.
 - **Secret redaction** — configured credentials plus every `sk-`-prefixed token are masked before upstream error text is echoed (capped at 200 characters); logged upstream URLs drop userinfo, query strings, and fragments.
 - **Headers and runtime** — every response carries `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`; the container runs as a non-root user.
 
@@ -635,7 +649,7 @@ curl http://127.0.0.1:5000/v1/audio/transcriptions \
 
 **The page loads but transcription returns `403` ("cross-site request rejected")**
 
-When the site is served from a domain or reverse proxy, the browser `Origin` is that domain and is not trusted by default. Add it to `ALLOWED_ORIGIN_HOSTS` (comma separated, no scheme) and restart. `127.0.0.1`, `localhost`, and direct IP access work without configuration.
+When the site is served from a domain or reverse proxy, the browser `Origin` is that domain and is not trusted by default. Add that origin to `ALLOWED_ORIGIN_HOSTS` (comma separated) and restart: `stt.example.com` trusts that host on `80`/`443` and `PORT`, while `stt.example.com:8443` or `https://stt.example.com:8443` trusts only that exact scheme/host/port combination. `127.0.0.1`, `localhost`, and direct IP access work without configuration.
 
 **The container is `Up` but the browser cannot connect**
 
